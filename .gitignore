@@ -1,0 +1,11 @@
+build*/
+sim_out/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+.pio/
+platform/esp32cam/sdkconfig.esp32cam
+platform/esp32cam/managed_components/
+platform/esp32cam/dependencies.lock
+platform/esp32cam/*.log

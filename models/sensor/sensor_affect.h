@@ -1,0 +1,13 @@
+#ifndef NYA_MODEL_SENSOR_AFFECT_H
+#define NYA_MODEL_SENSOR_AFFECT_H
+
+#include "nya/model.h"
+
+extern const nya_model_t nya_model_sensor_affect;
+
+#define NYA_MODEL_SENSOR_AFFECT_INPUT_COUNT 14u
+#define NYA_MODEL_SENSOR_AFFECT_OUTPUT_COUNT 5u
+#define NYA_MODEL_SENSOR_AFFECT_ARENA_BYTES 64u
+#define NYA_MODEL_SENSOR_AFFECT_MACS 800u
+
+#endif /* NYA_MODEL_SENSOR_AFFECT_H */

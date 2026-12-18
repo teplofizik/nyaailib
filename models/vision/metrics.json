@@ -1,0 +1,87 @@
+{
+  "model": "vision_36x24",
+  "architecture": {
+    "input": [
+      24,
+      36,
+      3
+    ],
+    "conv1": "3x3 s2 3->12 same+relu",
+    "dw1": "3x3 s2 12 depthwise same+relu",
+    "pw1": "1x1 12->16 +relu",
+    "dw2": "3x3 s1 16 depthwise same+relu",
+    "pw2": "1x1 16->16 +relu",
+    "zone_head": "avgpool 2x3 s2x3 -> 1x1 16->2 -> sigmoid -> reshape 18",
+    "line_head": "conv 12x1 12->12 -> relu -> reshape 216 -> dense 216->24 -> relu -> dense 24->8 -> sigmoid",
+    "output": "concat(line[8], zones[18]) = 26"
+  },
+  "samples": {
+    "train": 12000,
+    "train_pool": 4800,
+    "val": 1200,
+    "eval": 360,
+    "eval_pool": 144,
+    "pool_fraction": 0.4
+  },
+  "seed": 20261220,
+  "device": "cpu",
+  "epochs": {
+    "float": 120,
+    "qat": 10
+  },
+  "float_val_loss": 1.5323557567596435,
+  "qat_val_loss": 1.5200805854797363,
+  "metrics": {
+    "line_present_acc": 0.875,
+    "line_color_acc": 0.8186046511627907,
+    "line_offset_mae": 0.2493017315864563,
+    "zone_interest_acc": 0.9601851851851851,
+    "zone_interest_precision": 0.7640117994100295,
+    "zone_interest_recall": 0.8409090909090909,
+    "zone_size_mae": 0.03182736039161682,
+    "overall_mae": 0.059683363884687424,
+    "eval_sim_seconds": 17.324616193771362
+  },
+  "domains": {
+    "scenes": {
+      "line_present_acc": 0.9444444444444444,
+      "line_color_acc": 0.9150326797385621,
+      "line_offset_mae": 0.18814463913440704,
+      "zone_interest_acc": 0.9783950617283951,
+      "zone_interest_precision": 0.9112903225806451,
+      "zone_interest_recall": 0.9186991869918699,
+      "zone_size_mae": 0.031684957444667816,
+      "overall_mae": 0.043125804513692856,
+      "samples": 216
+    },
+    "pool": {
+      "line_present_acc": 0.7708333333333334,
+      "line_color_acc": 0.5806451612903226,
+      "line_offset_mae": 0.40022164583206177,
+      "zone_interest_acc": 0.9328703703703703,
+      "zone_interest_precision": 0.3626373626373626,
+      "zone_interest_recall": 0.532258064516129,
+      "zone_size_mae": 0.03204096853733063,
+      "overall_mae": 0.08451970666646957,
+      "samples": 144
+    }
+  },
+  "scales": {
+    "input": 0.00392156862745098,
+    "hidden_u8": [
+      0.012321162971795774,
+      0.016112357681872802,
+      0.03137254901960784,
+      0.03137254901960784,
+      0.03137254901960784,
+      0.03137254901960784,
+      0.03137254901960784
+    ],
+    "zone_logit_s8": 0.047244094488188976,
+    "line_logit_s8": 0.047244094488188976,
+    "output_prob_u8": 0.00392156862745098
+  },
+  "macs": 144552,
+  "arena_bytes": 6048,
+  "weight_params": 8278
+}
