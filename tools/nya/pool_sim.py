@@ -75,6 +75,15 @@ class PoolRing:
 
 
 @dataclass
+class PoolLine:
+    """Coloured floor line (polyline in metres); several may intersect."""
+
+    color_name: str = "yellow"
+    path: tuple[tuple[float, float], ...] | None = None
+    width: float | None = None  # metres; None -> PoolConfig.line_width
+
+
+@dataclass
 class PoolConfig:
     width: float = 5.0       # X, metres
     length: float = 7.0      # Y, metres
@@ -93,6 +102,9 @@ class PoolConfig:
     line_width: float = 0.12  # constant physical line width, metres
     line_color_name: str = "yellow"
     line_path: tuple[tuple[float, float], ...] | None = None  # None = straight along Y at x=0
+    lines: tuple[PoolLine, ...] | None = None  # optional multi-line floor
+    line_target_color: str | None = None       # target line for labels/ground truth
+    line_label_rule: str = "target"            # target | center
     markers: tuple[PoolMarker, ...] | None = None  # None = default markers
     rings: tuple[PoolRing, ...] = ()               # upright ring/gate targets
     tile_size: float = 0.4
@@ -108,12 +120,55 @@ class PoolConfig:
     vertical_speed: float = 0.35  # m/s at full vertical control
 
 
-def default_line_path(cfg: PoolConfig) -> list[tuple[float, float]]:
+def _raw_line_path(cfg: PoolConfig,
+                   path: tuple[tuple[float, float], ...] | None = None) -> list[tuple[float, float]]:
+    if path is not None:
+        return [(float(x), float(y)) for x, y in path]
     if cfg.line_path is not None:
-        return list(cfg.line_path)
+        return [(float(x), float(y)) for x, y in cfg.line_path]
     y0 = -0.46 * cfg.length
     y1 = 0.46 * cfg.length
     return [(0.0, y0), (0.0, y1)]
+
+
+def _resolve_line(cfg: PoolConfig, line: PoolLine) -> PoolLine:
+    width = cfg.line_width if line.width is None else float(line.width)
+    return PoolLine(
+        color_name=str(line.color_name),
+        path=tuple(_raw_line_path(cfg, line.path)),
+        width=width,
+    )
+
+
+def pool_lines(cfg: PoolConfig) -> list[PoolLine]:
+    """All floor lines (legacy single line when `cfg.lines` is None)."""
+    if cfg.lines is not None:
+        return [_resolve_line(cfg, ln) for ln in cfg.lines]
+    return [_resolve_line(
+        cfg, PoolLine(cfg.line_color_name, cfg.line_path, cfg.line_width)
+    )]
+
+
+def target_pool_line(cfg: PoolConfig) -> PoolLine:
+    """The line used by ground-truth labels and `place_on_line`."""
+    if cfg.lines is not None:
+        lines = pool_lines(cfg)
+        if not lines:
+            return PoolLine(cfg.line_color_name, tuple(_raw_line_path(cfg)), cfg.line_width)
+        if cfg.line_target_color is not None:
+            for ln in lines:
+                if ln.color_name == cfg.line_target_color:
+                    return ln
+        for ln in lines:
+            if ln.color_name == cfg.line_color_name:
+                return ln
+        return lines[0]
+    return pool_lines(cfg)[0]
+
+
+def default_line_path(cfg: PoolConfig) -> list[tuple[float, float]]:
+    line = target_pool_line(cfg)
+    return list(line.path or _raw_line_path(cfg))
 
 
 def s_curve_path(
@@ -258,6 +313,29 @@ class PoolSim:
             raise ValueError("negative/zero parameter")
         if c.line_color_name not in LINE_PALETTE:
             raise ValueError(f"unknown line colour {c.line_color_name!r}")
+        if c.lines is not None:
+            if not isinstance(c.lines, (tuple, list)):
+                raise ValueError("lines must be a tuple/list of PoolLine")
+            for ln in c.lines:
+                if not isinstance(ln, PoolLine):
+                    raise ValueError("lines must contain PoolLine objects")
+                if ln.color_name not in LINE_PALETTE:
+                    raise ValueError(f"unknown line colour {ln.color_name!r}")
+                if ln.width is not None and ((not np.isfinite(ln.width)) or ln.width < 0.0):
+                    raise ValueError("line width must be >= 0")
+                path = _raw_line_path(c, ln.path)
+                if len(path) < 2 or not all(
+                    np.isfinite(x) and np.isfinite(y) for x, y in path
+                ):
+                    raise ValueError("line path must have at least 2 finite points")
+            if c.line_target_color is not None and c.line_target_color not in {
+                ln.color_name for ln in c.lines
+            }:
+                raise ValueError(
+                    f"line_target_color {c.line_target_color!r} is not among the lines"
+                )
+        if c.line_label_rule not in ("target", "center"):
+            raise ValueError("line_label_rule must be 'target' or 'center'")
         if c.background_style not in BACKGROUND_STYLES:
             raise ValueError(
                 f"unknown background_style {c.background_style!r}; "
@@ -539,14 +617,16 @@ class PoolSim:
                 factor = (1.0 + c.caustics * 0.5 * pat).astype(np.float32)
                 col[solid] *= factor[:, None]
 
-        # ---- line on the floor --------------------------------------------
-        path = default_line_path(c)
-        if c.line_width > 0.0 and len(path) >= 2:
-            idx = np.nonzero(face == FLOOR)[0]
-            if idx.size:
-                px = hx[idx]
-                py = hy[idx]
-                d2 = np.full(idx.shape, np.float32(1.0e9), dtype=np.float32)
+        # ---- coloured lines on the floor -----------------------------------
+        floor_idx = np.nonzero(face == FLOOR)[0]
+        if floor_idx.size:
+            px = hx[floor_idx]
+            py = hy[floor_idx]
+            for line in pool_lines(c):
+                path = list(line.path or [])
+                if line.width is None or line.width <= 0.0 or len(path) < 2:
+                    continue
+                d2 = np.full(floor_idx.shape, np.float32(1.0e9), dtype=np.float32)
                 for (ax, ay), (bx, by) in zip(path[:-1], path[1:]):
                     vx = np.float32(bx - ax)
                     vy = np.float32(by - ay)
@@ -558,10 +638,10 @@ class PoolSim:
                     ddy = py - (np.float32(ay) + tp * vy)
                     d2 = np.minimum(d2, ddx * ddx + ddy * ddy)
                 dist = np.sqrt(d2)
-                half = np.float32(c.line_width * 0.5)
+                half = np.float32(line.width * 0.5)
                 cov = _smooth_cov(dist, half, 0.012)
-                lc = np.array(LINE_PALETTE[c.line_color_name], dtype=np.float32)
-                col[idx] = col[idx] * (1.0 - cov[:, None]) + lc[None, :] * cov[:, None]
+                lc = np.array(LINE_PALETTE[line.color_name], dtype=np.float32)
+                col[floor_idx] = col[floor_idx] * (1.0 - cov[:, None]) + lc[None, :] * cov[:, None]
 
         # ---- markers -------------------------------------------------------
         aa = 0.012
@@ -681,17 +761,10 @@ class PoolSim:
             return np.array(c.floor_color, dtype=np.float32)
         return np.array(c.wall_color, dtype=np.float32)
 
-    def line_ground_truth(self) -> tuple[float, float, int]:
-        """(present, offset in [-1,1], colour index or -1) on the 36x24 view.
-
-        The line is "present" when its centreline crosses the lower reference
-        row (86% down the model image), or passes through the lower band, AND is
-        actually visible at that point: water fog does not wipe out its contrast
-        and its projected thickness is at least a fraction of a model pixel.
-        Offset is its horizontal position at that row.
-        """
+    def _line_candidate(self, line: PoolLine) -> tuple[float, float, int]:
+        """Visibility/offset/colour of one line on the model reference row."""
         c = self.cfg
-        path = default_line_path(c)
+        path = list(line.path or [])
         chunks = []
         for (ax, ay), (bx, by) in zip(path[:-1], path[1:]):
             dist = math.hypot(bx - ax, by - ay)
@@ -706,7 +779,8 @@ class PoolSim:
         u, v, valid, W, H = self._project_points(points)
         um, vm = self._render_to_model_uv(u, v, W, H)
         y_ref = 24.0 * 0.86
-        lc = np.array(LINE_PALETTE[c.line_color_name], dtype=np.float32)
+        lc = np.array(LINE_PALETTE[line.color_name], dtype=np.float32)
+        line_width = float(line.width if line.width is not None else c.line_width)
         bg = np.array(c.floor_color, dtype=np.float32)
         contrast = float(np.linalg.norm(lc - bg))
 
@@ -727,7 +801,7 @@ class PoolSim:
             view = ray / dist
             # apparent width of the floor stripe, in 36x24 model pixels
             thickness = (
-                float(c.line_width) * math.sqrt(max(0.0, 1.0 - float(np.dot(view, u_perp)) ** 2))
+                float(line_width) * math.sqrt(max(0.0, 1.0 - float(np.dot(view, u_perp)) ** 2))
                 / (dist * 2.0 * tan_h) * 36.0
             )
             eff = contrast * self._transmittance(dist)
@@ -777,10 +851,38 @@ class PoolSim:
             x = chosen
         offset = float(np.clip(2.0 * ((x + 0.5) / 36.0) - 1.0, -1.0, 1.0))
         try:
-            color = LINE_COLORS.index(c.line_color_name)
+            color = LINE_COLORS.index(line.color_name)
         except ValueError:
             color = -1
         return 1.0, offset, color
+
+    def line_ground_truth(self) -> tuple[float, float, int]:
+        """(present, offset in [-1,1], colour index or -1) on the 36x24 view.
+
+        The line is "present" when its centreline crosses the lower reference
+        row (86% down the model image), or passes through the lower band, AND is
+        actually visible at that point: water fog does not wipe out its contrast
+        and its projected thickness is at least a fraction of a model pixel.
+        Offset is its horizontal position at that row.
+
+        With `line_label_rule == "center"` and several lines on the floor, the
+        visible line crossing the reference row closest to the frame centre is
+        labelled (what a robot on a line should continue following).
+        """
+        c = self.cfg
+        if c.line_label_rule == "center" and c.lines:
+            best = None
+            best_key = None
+            for line in pool_lines(c):
+                cand = self._line_candidate(line)
+                if cand[0] <= 0.5:
+                    continue
+                key = abs(cand[1])
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best = cand
+            return best if best is not None else (0.0, 0.0, -1)
+        return self._line_candidate(target_pool_line(c))
 
     def zone_ground_truth(self) -> tuple[np.ndarray, np.ndarray]:
         """Per-zone (interest[9], size[9]) from visible projected markers.
@@ -979,7 +1081,10 @@ class PoolSimSource(FrameSource):
 
     def describe(self) -> str:
         c = self.sim.cfg
-        shape = "S-кривая" if c.line_path is not None else "прямая"
+        if c.lines is not None:
+            shape = f"{len(c.lines)} линии"
+        else:
+            shape = "S-кривая" if c.line_path is not None else "прямая"
         return (
             f"3D-бассейн {c.width:.1f}×{c.length:.1f}×{c.depth:.1f} м, "
             f"видимость {c.visibility:.1f} м, линия: {shape}, "

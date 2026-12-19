@@ -119,6 +119,44 @@ static void test_dequantize(void)
     CHECK(nya_dequantize(&t, out, 1u, NULL) == NYA_ERR_ARG);
 }
 
+static void test_color_detector(void)
+{
+    nya_color_estimate_t frame;
+    nya_color_estimate_t zones[NYA_COLOR_ZONES];
+    /* 3x3 neutral grey YUV */
+    uint8_t gray[3 * 3 * 3];
+    /* 3x3 saturated red-ish YUV (Y=80, Cb=40, Cr=210) */
+    uint8_t red[3 * 3 * 3];
+
+    for (int i = 0; i < 9; ++i) {
+        gray[i * 3 + 0] = 128u;
+        gray[i * 3 + 1] = 128u;
+        gray[i * 3 + 2] = 128u;
+        red[i * 3 + 0] = 80u;
+        red[i * 3 + 1] = 40u;
+        red[i * 3 + 2] = 210u;
+    }
+    CHECK(nya_color_detect_frame(gray, 3u, 3u, NYA_COLOR_FRAME_SAT_THRESHOLD, &frame) == NYA_OK);
+    CHECK(frame.brightness > 0.49f && frame.brightness < 0.52f);
+    CHECK(frame.saturation < 0.03f && frame.valid == 0u);
+    CHECK(frame.rgb[0] > 0.9f && frame.rgb[1] > 0.9f && frame.rgb[2] > 0.9f);
+
+    CHECK(nya_color_detect_frame(red, 3u, 3u, NYA_COLOR_FRAME_SAT_THRESHOLD, &frame) == NYA_OK);
+    CHECK(frame.valid == 1u && frame.saturation > 0.5f);
+    CHECK(frame.rgb[0] > 0.9f && frame.rgb[1] < 0.4f && frame.rgb[2] < 0.4f);
+    CHECK(frame.coverage > 0.9f);
+
+    CHECK(nya_color_detect_zones(red, 3u, 3u, NYA_COLOR_ZONE_SAT_THRESHOLD, zones) == NYA_OK);
+    for (uint32_t i = 0u; i < NYA_COLOR_ZONES; ++i) {
+        CHECK(zones[i].valid == 1u && zones[i].saturation > 0.5f);
+        CHECK(zones[i].rgb[0] > 0.9f && zones[i].rgb[1] < 0.4f);
+    }
+
+    CHECK(nya_color_detect_frame(NULL, 3u, 3u, 0.4f, &frame) == NYA_ERR_ARG);
+    CHECK(nya_color_detect_frame(gray, 2u, 3u, 0.4f, &frame) == NYA_ERR_SHAPE);
+    CHECK(nya_color_detect_zones(gray, 3u, 3u, 0.25f, NULL) == NYA_ERR_ARG);
+}
+
 static void test_misc(void)
 {
     const nya_backend_t *ref = nya_backend_reference();
@@ -136,6 +174,7 @@ int main(void)
     test_dtype_size();
     test_tensor_numel();
     test_dequantize();
+    test_color_detector();
     test_misc();
 
     if (g_failures != 0) {

@@ -13,6 +13,7 @@ from typing import Sequence
 import numpy as np
 
 from .compiler import CompiledModel
+from .color import color_channels
 from .errors import ModelError
 from .psyche import CompiledPsyche
 from .quant import dequantize, quantize
@@ -228,6 +229,13 @@ def run_vision_sequence(
             inputs[ch_int] = vreal[:, OUTPUT_ZONES_START + 2 * i]
         if ch_size in psyche.inputs:
             inputs[ch_size] = vreal[:, OUTPUT_ZONES_START + 2 * i + 1]
+    color_rows = [color_channels(frame) for frame in arr]
+    if color_rows:
+        for name in color_rows[0]:
+            if name in psyche.inputs:
+                inputs[name] = np.asarray(
+                    [row[name] for row in color_rows], dtype=np.float32
+                )
     if not inputs:
         raise ModelError("psyche consumes no channels produced by this pipeline")
 

@@ -19,6 +19,7 @@ from .bench import rgb_to_yuv, rgb_to_yuv36x24  # noqa: F401 (re-export)
 from .pool_sim import (
     BACKGROUND_STYLES,
     PoolConfig,
+    PoolLine,
     PoolMarker,
     PoolRing,
     PoolSim,
@@ -268,8 +269,62 @@ def random_rings(
     return tuple(rings)
 
 
+def _crossing_line_path(
+    rng: np.random.Generator,
+    target_path: list[tuple[float, float]],
+    width: float,
+    length: float,
+    margin: float = 0.25,
+) -> tuple[tuple[float, float], tuple[float, float]] | None:
+    """A straight line through a random point of `target_path`, clipped to the pool."""
+    seg_lens = [
+        math.hypot(target_path[i + 1][0] - target_path[i][0],
+                   target_path[i + 1][1] - target_path[i][1])
+        for i in range(len(target_path) - 1)
+    ]
+    if not seg_lens or sum(seg_lens) <= 1e-6:
+        return None
+    pick = float(rng.uniform(0.0, sum(seg_lens)))
+    acc = 0.0
+    px = py = 0.0
+    for i, sl in enumerate(seg_lens):
+        if pick <= acc + sl or i == len(seg_lens) - 1:
+            t = (pick - acc) / max(sl, 1e-9)
+            ax, ay = target_path[i]
+            bx, by = target_path[i + 1]
+            px, py = ax + (bx - ax) * t, ay + (by - ay) * t
+            break
+        acc += sl
+    # avoid nearly parallel lines (a crossing should be visually distinct)
+    tangent = (target_path[-1][0] - target_path[0][0],
+               target_path[-1][1] - target_path[0][1])
+    base_ang = math.atan2(tangent[1], tangent[0])
+    ang = base_ang + float(rng.choice([-1.0, 1.0]) * rng.uniform(0.35, 1.25))
+    dx, dy = math.cos(ang), math.sin(ang)
+    xmin, xmax = -width * 0.5 + margin, width * 0.5 - margin
+    ymin, ymax = -length * 0.5 + margin, length * 0.5 - margin
+    tmin, tmax = -1e9, 1e9
+    for p, d, lo, hi in ((px, dx, xmin, xmax), (py, dy, ymin, ymax)):
+        if abs(d) < 1e-6:
+            if p < lo or p > hi:
+                return None
+        else:
+            t1, t2 = (lo - p) / d, (hi - p) / d
+            if t1 > t2:
+                t1, t2 = t2, t1
+            tmin, tmax = max(tmin, t1), min(tmax, t2)
+    if tmax - tmin < 1.2:
+        return None
+    p1 = (px + dx * tmin, py + dy * tmin)
+    p2 = (px + dx * tmax, py + dy * tmax)
+    if not all(math.isfinite(v) for v in (*p1, *p2)):
+        return None
+    return p1, p2
+
+
 def random_pool_config(rng: np.random.Generator, render_w: int = 120, render_h: int = 90,
-                       *, noisy: bool = True) -> PoolConfig:
+                       *, noisy: bool = True,
+                       multi_line_prob: float = 0.0) -> PoolConfig:
     width = float(rng.uniform(3.2, 7.5))
     length = float(rng.uniform(4.5, 11.0))
     depth = float(rng.uniform(1.2, 4.0))
@@ -331,6 +386,25 @@ def random_pool_config(rng: np.random.Generator, render_w: int = 120, render_h: 
         surface_color=surface,
     )
     cfg.line_path = tuple(random_line_path(rng, width, length))
+    if multi_line_prob > 0.0 and rng.uniform() < multi_line_prob:
+        target_color = cfg.line_color_name
+        target_path = list(cfg.line_path)
+        n_extra = 2 if rng.uniform() < 0.35 else 1
+        colors = [c for c in LINE_COLORS if c != target_color]
+        order = rng.permutation(len(colors))
+        lines = [PoolLine(target_color, tuple(target_path), cfg.line_width)]
+        for idx in order:
+            if len(lines) >= 1 + n_extra:
+                break
+            py = _crossing_line_path(rng, target_path, width, length)
+            if py is not None:
+                lines.append(PoolLine(colors[int(idx)], py, cfg.line_width))
+        if len(lines) > 1:
+            # keep target addressable by colour; randomise which line is on top
+            perm = rng.permutation(len(lines))
+            cfg.lines = tuple(lines[int(i)] for i in perm)
+            cfg.line_target_color = target_color
+            cfg.line_label_rule = "center"
     cfg.markers = random_markers(rng, cfg)
     return cfg
 
@@ -410,9 +484,12 @@ def _sample_robot_pose(rng: np.random.Generator, sim: PoolSim) -> None:
 
 def sample_pool_frame(rng: np.random.Generator, render_w: int = 120,
                       render_h: int = 90, *, width: int = 36,
-                      height: int = 24) -> tuple[np.ndarray, VisionLabels]:
+                      height: int = 24,
+                      multi_line_prob: float = 0.0) -> tuple[np.ndarray, VisionLabels]:
     """One synthetic training sample: (height x width YUV u8 [H,W,3], labels)."""
-    cfg = random_pool_config(rng, render_w, render_h)
+    cfg = random_pool_config(
+        rng, render_w, render_h, multi_line_prob=multi_line_prob
+    )
     sim = PoolSim(cfg, seed=int(rng.integers(0, 1_000_000_000)))
     sim.time = float(rng.uniform(0.0, 8.0))
     _sample_robot_pose(rng, sim)
@@ -424,7 +501,8 @@ def sample_pool_frame(rng: np.random.Generator, render_w: int = 120,
 
 def generate_pool_dataset(n: int, seed: int, render_w: int = 120,
                           render_h: int = 90, *, width: int = 36,
-                          height: int = 24):
+                          height: int = 24,
+                          multi_line_prob: float = 0.0):
     """Returns (frames NCHW u8 [N,3,H,W], labels list, targets [N,30])."""
     rng = np.random.default_rng(seed)
     frames = np.empty((n, 3, height, width), dtype=np.uint8)
@@ -432,7 +510,8 @@ def generate_pool_dataset(n: int, seed: int, render_w: int = 120,
     labels: list[VisionLabels] = []
     for i in range(n):
         yuv, lab = sample_pool_frame(
-            rng, render_w, render_h, width=width, height=height
+            rng, render_w, render_h, width=width, height=height,
+            multi_line_prob=multi_line_prob,
         )
         frames[i] = yuv.transpose(2, 0, 1)
         targets[i] = labels_to_targets(lab)

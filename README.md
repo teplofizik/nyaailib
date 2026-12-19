@@ -52,8 +52,11 @@ tools/nya/pool_dataset.py     генератор обучающих кадров
                               гладкий, полосы, кирпич), прямые/ломаные/кривые
                               линии и позы с уводом курса, метки + метки GT
 tools/nya/line_follow.py      вождение по линии: LineFollower (line.present/offset
-                              → скорость/поворот) и headless-прогон с метриками
+                              → скорость/поворот; target-color/coasting) и headless-прогон
 tools/simulate_pool_line.py   CLI-эксперимент вождения по линии + графики
+tools/nya/multiline.py        мультилинии: 2-3 пересекающиеся цветные линии и
+                              цвето-селективный offset на контрольной строке YUV
+tools/simulate_pool_multiline.py  CLI: пройти каждую из 2-3 пересекающихся линий отдельно
 tools/nya/marker_approach.py  путь к метке: MarkerApproacher (зоны → руль/ход,
                               стоп когда метка большая и fear ≥ порога)
 tools/simulate_pool_marker.py CLI-эксперимент «заметить метку → плыть → испугаться
@@ -198,6 +201,70 @@ python tools\simulate_pool_line.py --color yellow --markers # с метками-
 вождение по прямой и кривой сохранилось. CLI: `--path s`, `--background
 tiles|plain|stripes|bricks`, `--markers` (метки-отвлечения).
 
+**Две-три пересекающиеся линии — пройти каждую отдельно.** На полу рисуются
+2–3 цветные линии (`PoolConfig.lines: tuple[PoolLine, ...]`), пересекающиеся
+в центре бассейна; робот для каждой целевой линии ставится на её начало
+(`place_on_line`) и должен провести её через перекрёсток, не перескакивая на
+чужие линии:
+
+```powershell
+python tools\simulate_pool_multiline.py --lines 3 --background tiles
+python tools\simulate_pool_multiline.py --lines 2 --vision-spec models/vision/vision_72x48_spec.npz
+python tools\simulate_color_head.py --task multi --lines 3 --background tiles
+python tools\simulate_color_head.py --task single --path straight --color all
+```
+
+**Три варианта восприятия линии (что выбрать):**
+
+| Вариант | Где | Плюсы | Минусы |
+|---|---|---|---|
+| Штатная модель `vision_36x24/72x48` (30 выходов, C) | `models/vision/vision_*` | Готова к прошивке ESP32/RPi, квантованный C, даёт линию + 6 цветов + 3×3 зоны + кольцо; одна линия любого цвета, зоны, кольца, психика | Одна `line`-голова: на 2–3 пересекающихся линиях путает цвет (0.16–0.66) и offset (MAE 0.15–0.20); 167k/653k MAC; контракт фиксирован 30 выходов |
+| Классический цвето-селективный детектор | `nya.multiline.detect_color_line_offset` | На мультилиниях самый точный: offset MAE 0.003–0.011, детекция 93–100%, 0 MAC и не нужен тренинг; 3/3 линии на всех 4 фонах | Только Python/NumPy (в C-прошивку не вынесен), нужен известный `target_color`, эвристика на медиану строки/палитру, не даёт per-color вероятностей и не обучается |
+| Опциональная per-color нейроголова `color_head_36x24` | `models/vision/color_head_36x24.npz`, `tools/nya/color_head.py` | Одна крошечная модель (524 параметра, 24 384 MAC, NumPy-инференс) выдаёт 6× presence + 6× offset; работает и на одиночной линии всех 6 цветов без подсказки цвета (argmax), и на мультилиниях; 3/3 мультилинии и 6/6 одиночных прямых на tiles/plain | Не в контракте 30-выходной модели/C-прошивке; на мультилиниях уступает классическому селектору (offset MAE 0.021–0.024, детекция 97–98% против 0.003–0.011/93–100%); S-кривая на границе (боковой уход 25.6–26.7 см); только 36×24, обучается PyTorch-скриптом |
+
+Одиночная `line`-голова штатной нейросети (`line.offset` + цвет) на разноцветных
+линиях путается: цвет 0.16–0.66, offset MAE 0.15–0.20, поэтому в мультилинейном
+эксперименте руль использует лёгкий **цвето-селективный детектор**
+(`nya.multiline.detect_color_line_offset`): на нижней контрольной строке
+модельного YUV он вычитает медианный фон строки, сопоставляет отклонение с
+палитрой 6 цветов линий и возвращает взвешенный offset нужного цвета; нейросеть
+по-прежнему крутит психику/аффекты в цикле. На перекрёстке целевая линия может
+кратковременно перекрываться другой — `LineFollowerConfig(lost_grace=0.7)`
+продолжает идти прямо ~0.7 с до восстановления линии. Результат (плитка,
+seed=1): **пройдены все 3/3 линии** — жёлтая 5.22/6.02 м, красная 5.20/5.99 м,
+синяя 5.18/5.99 м (линия уходит из нижней строки за ~0.8 м до торца, покрытие
+86–87%), боковое отклонение 0.0–0.6 см в среднем (макс 0–3.7 см), детекция
+93–100%, offset MAE 0.003–0.011, цвет 93–100%; то же на фонах
+plain/stripes/bricks. Графики: `sim_out/multiline_follow.png`,
+`sim_out/multiline_follow_frames.png`. Пробовали и per-color нейроголову (dense
+24/48 → 6 presence + spatial attention conv 12→6 + softmax/softargmax;
++0.3–2.7 тыс. MAC, +0.2–1.0 тыс. параметров): на мультилиниях offset MAE
+оставался ~0.4–0.5, presence recall ~0.2 — для сцены «достаточно нормально»
+не хватило, поэтому голову и эксперимент откатил; в `pool_dataset` остался
+только опциональный `multi_line_prob` и правило меток `line_label_rule="center"`
+как задел. Опциональная per-color голова `color_head_36x24` добавлена в
+репозиторий отдельным артефактом (не меняя контракт 30-выходной модели):
+`1×1 conv 3→32` по YUV → ReLU → `max` по строкам 20–22 → на каждый цвет
+колоночный `softmax`-attention (температура 2) с soft-argmax по X, а presence
+берётся attention-пулингом колоночных признаков (`att @ col` → linear) — так
+тонкие белая/зелёная/чёрная линии не теряются за максимумом фона. 524
+параметра, 24 384 MAC. Обучена на смеси 50% мультилиний (2–3 линии
+жёлтый/красный/синий) и 50% одиночных линий всех 6 цветов по фонам
+tiles/plain/stripes/bricks (1600 train / 400 val, 2200 шагов, `pos_weight=2`).
+Валидация: offset MAE **0.031**, presence acc **0.980** (P 0.956 / R 0.967);
+одиночные линии — offset MAE 0.016, recall 0.979, цвет 0.995; мультилинии —
+offset MAE 0.038, recall 0.961. В замкнутом контуре (seed=1): одиночная прямая
+все 6 цветов — **6/6 PASS** на tiles и plain (покрытие 84–85%, боковое 0 см,
+детекция 87–94%, offset MAE 0.018–0.040, цвет 87–94% при argmax-выборе);
+мультилинии — **3/3 PASS** (покрытие 85%, боковое 0 см, offset MAE 0.021–0.024,
+цвет 97–98%); S-кривая — покрытие 86%, но боковое 25.6–26.7 см (на границе
+критерия 25 см, сопоставимо со штатной моделью 24–43 см). Запуск:
+`python tools\train_color_head.py --device cpu`, демо/оценка:
+`python tools\simulate_color_head.py --task both`, тесты:
+`tools/tests/test_color_head.py`. В прошивку/C-рантайм голова пока не
+экспортирована — это отдельный Python/NumPy-вариант для сравнения и
+дальнейшего переноса в C при необходимости.
+
 **Плыть к метке и испугаться (`--auto-marker`)** — в бассейне остаётся одна
 целевая метка (красный круг 1 м на дальней стене, линия выключена). Модель
 замечает её по зонам (`zone_interest`/`zone_size`), рулит по горизонтальному
@@ -322,6 +389,23 @@ CTest `m4_adapter` проверяет адаптер прошивки, а `pytes
 (наличие/смещение/цвет линии, зоны) и строит `line_examples.png`,
 `looming_demo.png`, `looming_frames.png`.
 
+**Цветовой детектор (яркость + RGB + зоны внимания).** `tools/nya/color.py`
+и C-ядро `include/nya/color.h` / `src/core/color.c` считают по модельному YUV
+без нейросети и без динамической памяти: `brightness` (средняя яркость
+0..1), `saturation` (2·|mean Cb,Cr offset| в 0..1), нормализованный `rgb`
+(максимум компоненты = 1, серый = 1,1,1; умножить на яркость — приблизительный
+абсолютный RGB), `coverage` (доля пикселей с сильным хромом ≥ 0.35) и `valid`
+(порог насыщенности: 0.40 для кадра, 0.25 для зоны). Кадровый детектор берёт
+среднее по всему кадру (срабатывает на цветной фонарь/заливку), зонный —
+3×3 зоны со взвешиванием хрома к насыщенным пикселям, чтобы цветная метка
+подкрашивала свою зону на цветном фоне воды. Результат кладётся в опциональные
+каналы `vision.color.*` и `vision.zone{i}.color.*` (bench/pipeline), в
+`ModelSession` — `frame_color` / `zone_colors`. Демо:
+`python tools\simulate_color.py` (график `sim_out/color_detector.png` и
+примеры: серый кадр, красный фонарь, жёлтая наклейка, жёлтая метка в
+бассейне); тесты — `tools/tests/test_color.py` и `test_color_detector` в
+`tests/test_core.c`.
+
 Сценарии: `calm`, `cold_drain` (с пропаданием датчика температуры),
 `overheat`, `shake_and_tip`, `impact`, `freefall`, `looming_habituation`
 (приближение → страх, привыкание → падение интереса, новизна).
@@ -346,6 +430,9 @@ python tools/train_vision_model.py --device cpu
 python tools/train_vision_model.py --width 72 --height 48 --render-width 160 --render-height 120 --init-from models/vision/vision_36x24_spec.npz
 # (для shipped vision_72x48 артефакта затем 8 эпох fine-tune: --epochs-float 8 --epochs-qat 8
 #  --lr-float 2e-4 --lr-qat 2e-5 --ring-weight 10 --init-from models/vision/vision_72x48_spec.npz)
+
+# опциональная per-color голова (PyTorch, CPU ~2.5 мин; artifacts в models/vision/):
+python tools/train_color_head.py --device cpu --train-samples 1600 --val-samples 400 --multi-line-fraction 0.5 --steps 2200 --seed 3 --pos-weight 2.0 --hidden 32
 ```
 
 `models/sensor/sensor_affect_spec.npz` — квантованная спецификация без

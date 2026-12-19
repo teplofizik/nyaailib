@@ -26,6 +26,7 @@ add_library(nya STATIC
   src/core/activation_ref.c
   src/core/conv_ref.c
   src/core/tensor_ops_ref.c
+  src/core/color.c
   src/psyche/psyche.c
 )
 target_include_directories(nya PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -38,6 +39,9 @@ set(NYA_PY_FILES
   tools/nya/export_c.py
   tools/nya/graph_model.py
   tools/nya/luts.py
+  tools/nya/color.py
+  tools/nya/color_head.py
+  tools/nya/multiline.py
   tools/nya/model_io.py
   tools/nya/pipeline.py
   tools/nya/psyche.py

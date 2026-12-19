@@ -109,7 +109,8 @@ def _round_half_away_np(x: np.ndarray) -> np.ndarray:
 
 def generate_dataset(n: int, seed: int, pool_fraction: float = 0.0,
                      *, width: int | None = None, height: int | None = None,
-                     render_w: int = 120, render_h: int = 90):
+                     render_w: int = 120, render_h: int = 90,
+                     multi_line_prob: float = 0.0):
     """Builds n samples: a `pool_fraction` share from the 3D pool simulator,
     the rest from the 2D synthetic sticker/line scenes.
 
@@ -129,7 +130,8 @@ def generate_dataset(n: int, seed: int, pool_fraction: float = 0.0,
     for i in range(n):
         if domains[i] == 1:
             frame_nhwc, lab = sample_pool_frame(
-                rng, render_w, render_h, width=width, height=height
+                rng, render_w, render_h, width=width, height=height,
+                multi_line_prob=multi_line_prob,
             )
         else:
             frame_nhwc, lab = sample_random_scene(
@@ -303,6 +305,7 @@ def train(args) -> dict:
     ZONE_K_W = (FRAME_W // 4) // 3
     render_w = int(getattr(args, "render_width", 120))
     render_h = int(getattr(args, "render_height", 90))
+    multi_line_prob = float(getattr(args, "multi_line_prob", 0.0))
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -313,10 +316,12 @@ def train(args) -> dict:
     train_frames, _, train_targets, train_dom = generate_dataset(
         args.train_samples, args.seed, args.pool_fraction,
         width=FRAME_W, height=FRAME_H, render_w=render_w, render_h=render_h,
+        multi_line_prob=multi_line_prob,
     )
     val_frames, val_labels, val_targets, val_dom = generate_dataset(
         args.val_samples, args.seed + 1, args.pool_fraction,
         width=FRAME_W, height=FRAME_H, render_w=render_w, render_h=render_h,
+        multi_line_prob=multi_line_prob,
     )
     print(
         f"dataset: train={len(train_frames)} (pool {int(train_dom.sum())}) "
@@ -904,6 +909,9 @@ def parse_args(argv=None):
                    help="3D pool renderer width before downsampling")
     p.add_argument("--render-height", type=int, default=90,
                    help="3D pool renderer height before downsampling")
+    p.add_argument("--multi-line-prob", type=float, default=0.0,
+                   help="probability that a pool frame has 2-3 crossing floor lines "
+                        "(labels follow the line closest to frame centre)")
     p.add_argument("--train-samples", type=int, default=12000)
     p.add_argument("--val-samples", type=int, default=1200)
     p.add_argument("--pool-fraction", type=float, default=0.4,

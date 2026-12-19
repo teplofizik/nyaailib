@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from . import compiler as _compiler  # noqa: F401  (keeps import side effects local)
+from .color import ColorEstimate, color_channels, detect_frame_color, detect_zone_colors
 from .compiler import CompiledModel, compile_model
 from .errors import ModelError
 from .graph_model import compile_graph, load_graph_model
@@ -30,6 +31,7 @@ from .sensor_teacher import (
 from .vision import (
     LINE_COLORS,
     OUTPUT_LINE_COLOR_START,
+    OUTPUT_LINE_OFFSET,
     OUTPUT_RING_DX,
     OUTPUT_RING_DY,
     OUTPUT_RING_PRESENT,
@@ -295,6 +297,8 @@ class BenchResult:
     ring_dx: float = 0.0
     ring_dy: float = 0.0
     ring_radius: float = 0.0
+    frame_color: ColorEstimate | None = None
+    zone_colors: list[ColorEstimate] | None = None
 
 
 class ModelSession:
@@ -420,6 +424,11 @@ class ModelSession:
 
         p.step(self.state, self.channels, float(dt))
         affects = {name: float(self.channels[cid]) for name, cid in self._aff_ch.items()}
+        frame_color = detect_frame_color(arr)
+        zone_colors = detect_zone_colors(arr)
+        for name, val in color_channels(arr).items():
+            if name in p.inputs:
+                self.channels[p.channel_id(name)] = np.float32(val)
         color_scores = {
             name: float(real[OUTPUT_LINE_COLOR_START + j])
             for j, name in enumerate(LINE_COLORS)
@@ -445,6 +454,8 @@ class ModelSession:
             ring_dx=ring_dx,
             ring_dy=ring_dy,
             ring_radius=ring_radius,
+            frame_color=frame_color,
+            zone_colors=zone_colors,
         )
 
 

@@ -21,11 +21,13 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field, replace
+from typing import Callable
 
 import numpy as np
 
 from .bench import ModelSession, rgb_to_yuv36x24  # noqa: F401 (re-export)
-from .pool_sim import PoolConfig, PoolSim, default_line_path
+from .multiline import detect_color_line_offset
+from .pool_sim import PoolConfig, PoolSim, default_line_path, target_pool_line
 from .vision import LINE_COLORS
 
 
@@ -40,6 +42,14 @@ class LineFollowerConfig:
     p_steer: float = 0.30      # below this line.present -> lost (no steering)
     p_forward: float = 0.55    # below this line.present -> slow crawl only
     lost_stop_time: float = 0.8  # seconds of lost line before stopping
+    # optional target-colour tracking (multi-line floor)
+    target_color: str | None = None
+    use_color_selector: bool = True
+    color_grace: float = 0.5
+    color_coast_speed: float = 0.30
+    color_margin: float = 0.0
+    lost_grace: float = 0.0         # coast straight briefly over a crossing/noise loss
+    lost_coast_speed: float = 0.30
 
 
 class LineFollower:
@@ -53,16 +63,39 @@ class LineFollower:
         self.filtered_offset = 0.0
         self._prev_err = 0.0
         self.lost_time = 0.0
+        self.wrong_color_time = 0.0
         self.mode = "track"
 
     @property
     def is_lost(self) -> bool:
         return self.lost_time >= self.cfg.lost_stop_time and self.lost_time > 0.0
 
-    def update(self, line_present: float, line_offset: float, dt: float) -> tuple[float, float]:
+    def update(
+        self,
+        line_present: float,
+        line_offset: float,
+        dt: float,
+        *,
+        color_scores: dict[str, float] | None = None,
+    ) -> tuple[float, float]:
         """Returns (forward, turn) commands in [-1, 1] for the next tick."""
         c = self.cfg
         dt = max(float(dt), 1e-3)
+        if c.target_color is not None and color_scores:
+            p_target = float(color_scores.get(c.target_color, 0.0))
+            best = max(color_scores, key=color_scores.get)
+            p_best = float(color_scores[best])
+            if best != c.target_color and p_best > p_target + c.color_margin:
+                self.wrong_color_time += dt
+                self._prev_err = 0.0
+                self.filtered_offset *= 0.7
+                if self.wrong_color_time <= c.color_grace:
+                    self.mode = "crossing"
+                    return float(c.color_coast_speed), 0.0
+                self.lost_time += dt
+                self.mode = "wrong_color"
+                return 0.0, 0.0
+            self.wrong_color_time = 0.0
         present = float(np.clip(line_present, 0.0, 1.0))
         offset = float(np.clip(line_offset, -1.0, 1.0))
         self.filtered_offset = c.ema * offset + (1.0 - c.ema) * self.filtered_offset
@@ -71,6 +104,9 @@ class LineFollower:
             self.lost_time += dt
             self._prev_err = 0.0
             self.filtered_offset *= 0.7
+            if c.lost_grace > 0.0 and self.lost_time <= c.lost_grace:
+                self.mode = "coast"
+                return float(c.lost_coast_speed), 0.0
             self.mode = "lost"
             return 0.0, 0.0
 
@@ -113,6 +149,9 @@ class LineFollowSample:
     turn: float
     interest: float
     boredom: float
+    model_present: float = 0.0
+    model_offset: float = 0.0
+    model_color: str = ""
 
 
 @dataclass
@@ -242,6 +281,7 @@ def run_line_follow(
     from_reset: bool = False,
     start_offset: float = 0.15,
     session: ModelSession | None = None,
+    perception: Callable[[np.ndarray, LineFollowerConfig], tuple[float, float, str]] | None = None,
     collect_frames: bool = False,
     frame_stride: int = 1,
     stop_at_end: bool = True,
@@ -253,6 +293,10 @@ def run_line_follow(
     otherwise the default landing pose of PoolSim is used.  Stops when the line
     is lost for `lost_stop_time`, when the robot reaches the far end of the
     line, or after `max_time`.
+
+    `perception` optionally replaces the model/colour-selector steering source:
+    a callable `(model_yuv, follower_config) -> (present, offset, color_name)`.
+    The vision model still runs in the loop for psyche/affects.
     """
     cfg = replace(sim_config) if sim_config is not None else PoolConfig()
     sim = PoolSim(cfg, seed=seed)
@@ -268,6 +312,8 @@ def run_line_follow(
     else:
         s_start = 0.0
     y_start = sim.y
+    selector = bool(follower.cfg.target_color is not None
+                    and follower.cfg.use_color_selector)
 
     rows: list[LineFollowSample] = []
     frames: list[np.ndarray] = []
@@ -282,6 +328,16 @@ def run_line_follow(
         gt = sim.vision_labels()
         gt_color = LINE_COLORS[gt.line_color] if 0 <= gt.line_color < len(LINE_COLORS) else None
         s_now, lateral = _project_on_path(path, float(sim.x), float(sim.y))
+        if perception is not None:
+            ctrl_present, ctrl_offset, ctrl_color = perception(yuv, follower.cfg)
+        elif selector:
+            ctrl_present, ctrl_offset = detect_color_line_offset(
+                yuv, str(follower.cfg.target_color)
+            )
+            ctrl_color = str(follower.cfg.target_color) if ctrl_present >= 0.5 else "none"
+        else:
+            ctrl_present, ctrl_offset = float(res.line_present), float(res.line_offset)
+            ctrl_color = str(res.line_color)
         row = LineFollowSample(
             time=i * dt,
             x=float(sim.x),
@@ -290,22 +346,29 @@ def run_line_follow(
             yaw_deg=float(sim.yaw_deg),
             progress=float(s_now - s_start),
             lateral=lateral,
-            line_present=float(res.line_present),
-            line_offset=float(res.line_offset),
-            line_color=str(res.line_color),
+            line_present=float(ctrl_present),
+            line_offset=float(ctrl_offset),
+            line_color=ctrl_color,
             gt_present=float(gt.line_present),
             gt_offset=float(gt.line_offset),
             gt_color=gt_color,
-            color_ok=bool(gt_color == res.line_color),
+            color_ok=bool(gt_color == ctrl_color),
             forward=float(forward),
             turn=float(turn),
             interest=float(res.affects.get("interest", 0.0)),
             boredom=float(res.affects.get("boredom", 0.0)),
+            model_present=float(res.line_present),
+            model_offset=float(res.line_offset),
+            model_color=str(res.line_color),
         )
         rows.append(row)
         if collect_frames and (i % max(1, frame_stride) == 0):
             frames.append(img.copy())
-        forward, turn = follower.update(res.line_present, res.line_offset, dt)
+        forward, turn = follower.update(
+            ctrl_present, ctrl_offset, dt,
+            color_scores=None if (selector or perception is not None)
+            else res.line_color_scores,
+        )
         if stop_at_end and len(path) >= 2 and s_now >= path_len - 0.05:
             reason = "end_of_line"
             break
@@ -319,7 +382,7 @@ def run_line_follow(
         y_start=float(y_start),
         y_line_start=y_line_start,
         y_line_end=y_line_end,
-        color=str(sim.cfg.line_color_name),
+        color=str(target_pool_line(sim.cfg).color_name),
         markers=True if sim.cfg.markers is None else len(sim.cfg.markers) > 0,
     )
     result.reason = reason
@@ -329,5 +392,17 @@ def run_line_follow(
     result.summary["distance_to_line_end_m"] = (
         float(path_len - s_now) if rows else 0.0
     )
+    result.summary["perception"] = (
+        "color_selector" if selector else ("custom" if perception is not None else "model")
+    )
+    if selector and rows:
+        vis_rows = [r for r in rows if r.gt_present > 0.5]
+        if vis_rows:
+            result.summary["model_color_acc"] = float(
+                np.mean([r.model_color == r.gt_color for r in vis_rows])
+            )
+            result.summary["model_offset_mae"] = float(
+                np.mean([abs(r.model_offset - r.gt_offset) for r in vis_rows])
+            )
     result.buckets = _buckets(rows)
     return result

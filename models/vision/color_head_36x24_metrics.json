@@ -1,0 +1,43 @@
+{
+  "name": "color_head_36x24",
+  "input": [
+    24,
+    36,
+    3
+  ],
+  "rows": [
+    20,
+    23
+  ],
+  "hidden": 32,
+  "tau": 2.0,
+  "params": 524,
+  "macs": 24384,
+  "train_samples": 1600,
+  "val_samples": 400,
+  "multi_line_fraction": 0.5,
+  "metrics": {
+    "offset_mae": 0.031359758004546164,
+    "presence_acc": 0.9804166666666667,
+    "presence_precision": 0.9555189456342669,
+    "presence_recall": 0.9666666666666667,
+    "color_acc_single": 0.9874476987447699,
+    "single_line": {
+      "offset_mae": 0.016024440606647636,
+      "presence_acc": 0.9906462585034014,
+      "presence_precision": 0.9631578947368421,
+      "presence_recall": 0.9786096256684492,
+      "color_acc_single": 0.9946524064171123
+    },
+    "multi_line": {
+      "offset_mae": 0.03830335208059223,
+      "presence_acc": 0.9705882352941176,
+      "presence_precision": 0.9520383693045563,
+      "presence_recall": 0.9612590799031477,
+      "color_acc_single": 0.9615384615384616
+    }
+  },
+  "artifacts": {
+    "weights": "color_head_36x24.npz"
+  }
+}
