@@ -30,6 +30,10 @@ from .sensor_teacher import (
 from .vision import (
     LINE_COLORS,
     OUTPUT_LINE_COLOR_START,
+    OUTPUT_RING_DX,
+    OUTPUT_RING_DY,
+    OUTPUT_RING_PRESENT,
+    OUTPUT_RING_RADIUS,
     OUTPUT_ZONES_START,
     VISION_OUTPUT_COUNT,
     ZONE_COUNT,
@@ -59,12 +63,13 @@ LINE_COLOR_RGB = {
 # ---------------------------------------------------------------------------
 # Frame preprocessing (matches platform/esp32cam/src/nya_image.c)
 # ---------------------------------------------------------------------------
-def rgb_to_yuv36x24(rgb: np.ndarray) -> np.ndarray:
-    """RGB u8 [H,W,3|4] -> 36x24 Y,Cb,Cr u8.
+def rgb_to_yuv(rgb: np.ndarray, width: int = IMG_W,
+               height: int = IMG_H) -> np.ndarray:
+    """RGB u8 [H,W,3|4] -> width x height Y,Cb,Cr u8 (3:2 centre crop).
 
-    Centre-crops to 3:2, box-averages with the exact firmware integer
-    rectangle mapping and converts with integer BT.601. For an image that is
-    already 36x24, every box is a single pixel.
+    Box-averages with the same integer rectangle mapping the ESP32 firmware
+    uses for 36x24 and converts with integer BT.601.  The crop is always 3:2
+    (the input aspect), so normalised labels are resolution independent.
     """
     arr = np.asarray(rgb)
     if arr.ndim != 3 or arr.shape[2] not in (3, 4):
@@ -76,19 +81,21 @@ def rgb_to_yuv36x24(rgb: np.ndarray) -> np.ndarray:
     h, w, _ = arr.shape
     if h < 1 or w < 1:
         raise ValueError("empty image")
+    if width < 1 or height < 1:
+        raise ValueError("model size must be positive")
 
     crop_w = w
-    crop_h = min(h, max(1, (w * IMG_H + IMG_W // 2) // IMG_W))
+    crop_h = min(h, max(1, (w * height + width // 2) // width))
     crop_y0 = (h - crop_h) // 2
 
-    dy = np.arange(IMG_H, dtype=np.int64)
-    dx = np.arange(IMG_W, dtype=np.int64)
-    sy0 = crop_y0 + (dy * crop_h) // IMG_H
-    sy1 = crop_y0 + ((dy + 1) * crop_h) // IMG_H
+    dy = np.arange(height, dtype=np.int64)
+    dx = np.arange(width, dtype=np.int64)
+    sy0 = crop_y0 + (dy * crop_h) // height
+    sy1 = crop_y0 + ((dy + 1) * crop_h) // height
     sy1 = np.maximum(sy1, sy0 + 1)
     np.minimum(sy1, h, out=sy1)
-    sx0 = (dx * crop_w) // IMG_W
-    sx1 = ((dx + 1) * crop_w) // IMG_W
+    sx0 = (dx * crop_w) // width
+    sx1 = ((dx + 1) * crop_w) // width
     sx1 = np.maximum(sx1, sx0 + 1)
     np.minimum(sx1, w, out=sx1)
 
@@ -113,6 +120,11 @@ def rgb_to_yuv36x24(rgb: np.ndarray) -> np.ndarray:
     v = (128 * r - 107 * g - 21 * b + 32768) // 256
     out = np.stack([y, u, v], axis=-1)
     return np.clip(out, 0, 255).astype(np.uint8)
+
+
+def rgb_to_yuv36x24(rgb: np.ndarray) -> np.ndarray:
+    """RGB u8 [H,W,3|4] -> 36x24 Y,Cb,Cr u8 (ESP32-CAM model input)."""
+    return rgb_to_yuv(rgb, IMG_W, IMG_H)
 
 
 def yuv36x24_to_rgb(yuv: np.ndarray) -> np.ndarray:
@@ -279,6 +291,10 @@ class BenchResult:
     traits: dict[str, float]
     preset: str
     model_ms: float = 0.0
+    ring_present: float = 0.0
+    ring_dx: float = 0.0
+    ring_dy: float = 0.0
+    ring_radius: float = 0.0
 
 
 class ModelSession:
@@ -301,6 +317,11 @@ class ModelSession:
         self.vision_model = vision_model
         self.sensor_model = sensor_model
         self.psyche = psyche
+        in_shape = getattr(vision_model, "input_shape", None)
+        if in_shape is None or len(in_shape) != 3 or int(in_shape[2]) != IMG_C:
+            raise ModelError(f"vision model input must be [H, W, {IMG_C}]")
+        self.img_h = int(in_shape[0])
+        self.img_w = int(in_shape[1])
         self.state, self.channels = psyche.init_arrays()
         self.traits: dict[str, float] = {}
         self.preset: str = "neutral"
@@ -355,6 +376,10 @@ class ModelSession:
         self.preset = "custom"
 
     # -- inference ----------------------------------------------------------
+    def to_model_yuv(self, rgb: np.ndarray) -> np.ndarray:
+        """RGB frame -> this model's YUV input resolution."""
+        return rgb_to_yuv(rgb, self.img_w, self.img_h)
+
     def process(
         self,
         model_yuv: np.ndarray,
@@ -364,9 +389,9 @@ class ModelSession:
         return_line_channels: bool = False,
     ) -> BenchResult:
         arr = np.asarray(model_yuv)
-        if arr.shape != (IMG_H, IMG_W, IMG_C):
+        if arr.shape != (self.img_h, self.img_w, IMG_C):
             raise ModelError(
-                f"model input must be [{IMG_H}, {IMG_W}, {IMG_C}], got {arr.shape}"
+                f"model input must be [{self.img_h}, {self.img_w}, {IMG_C}], got {arr.shape}"
             )
         if reset:
             self.reset()
@@ -400,6 +425,10 @@ class ModelSession:
             for j, name in enumerate(LINE_COLORS)
         }
         best_color = max(color_scores, key=color_scores.get)
+        ring_present = float(real[OUTPUT_RING_PRESENT])
+        ring_dx = float(2.0 * real[OUTPUT_RING_DX] - 1.0)
+        ring_dy = float(2.0 * real[OUTPUT_RING_DY] - 1.0)
+        ring_radius = float(real[OUTPUT_RING_RADIUS])
         return BenchResult(
             vision_q=vout,
             line_present=float(real[1]),
@@ -412,6 +441,10 @@ class ModelSession:
             traits=dict(self.traits),
             preset=self.preset,
             model_ms=model_ms,
+            ring_present=ring_present,
+            ring_dx=ring_dx,
+            ring_dy=ring_dy,
+            ring_radius=ring_radius,
         )
 
 
@@ -759,6 +792,12 @@ def render_model_view(
         cv2.circle(img, (x_line, h - 46), 4, tuple(int(v) for v in col), -1)
     else:
         cv2.line(img, (x_line, h - 30), (x_line, h - 2), (160, 160, 160), 1)
+    if float(result.ring_present) >= 0.5:
+        rx = int(round((result.ring_dx + 1.0) * 0.5 * (w - 1)))
+        ry = int(round((result.ring_dy + 1.0) * 0.5 * (h - 1)))
+        rr = max(2, int(round(float(result.ring_radius) * (w - 1) * 0.5)))
+        cv2.circle(img, (rx, ry), rr, (255, 90, 220), 2)
+        cv2.drawMarker(img, (rx, ry), (255, 90, 220), cv2.MARKER_CROSS, 8, 1)
     return img
 
 
@@ -798,4 +837,10 @@ def render_source_view(rgb: np.ndarray, result: BenchResult) -> np.ndarray:
         col = LINE_COLOR_RGB.get(result.line_color, (255, 255, 255))
         cv2.line(img, (lx, max(y0, y1 - ch // 5)), (lx, y1 - 1),
                  tuple(int(v) for v in col), thick + 1)
+    if float(result.ring_present) >= 0.5:
+        rx = int(round(x0 + (result.ring_dx + 1.0) * 0.5 * max(1, cw - 1)))
+        ry = int(round(y0 + (result.ring_dy + 1.0) * 0.5 * max(1, ch - 1)))
+        rr = max(3, int(round(float(result.ring_radius) * cw * 0.5)))
+        cv2.circle(img, (rx, ry), rr, (255, 90, 220), thick + 1)
+        cv2.drawMarker(img, (rx, ry), (255, 90, 220), cv2.MARKER_CROSS, 12, thick)
     return img

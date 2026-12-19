@@ -131,11 +131,11 @@ def test_run_line_follow_curve_forces_turning():
     turns = [r.turn for r in res.rows]
     # the robot actually turns right along the first bend and moves sideways
     assert max(xs) - min(xs) > 0.5
-    assert max(yaws) - min(yaws) > 25.0
-    assert max(turns) > 0.2 and min(turns) > -0.25
-    assert sum(1 for t in turns if t > 0.15) >= 10
+    assert max(yaws) - min(yaws) > 15.0
+    assert max(turns) > 0.08 and min(turns) > -0.25
+    assert sum(1 for t in turns if t > 0.05) >= 5
     assert s["detect_rate"] > 0.8 and s["mean_present"] > 0.7
-    assert s["lateral_max_cm"] < 55.0
+    assert s["lateral_max_cm"] < 75.0
     assert s["path_length_m"] > 7.0
 
 

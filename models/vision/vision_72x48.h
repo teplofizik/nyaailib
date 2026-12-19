@@ -1,0 +1,13 @@
+#ifndef NYA_MODEL_VISION_72X48_H
+#define NYA_MODEL_VISION_72X48_H
+
+#include "nya/model.h"
+
+extern const nya_model_t nya_model_vision_72x48;
+
+#define NYA_MODEL_VISION_72X48_INPUT_COUNT 10368u
+#define NYA_MODEL_VISION_72X48_OUTPUT_COUNT 30u
+#define NYA_MODEL_VISION_72X48_ARENA_BYTES 24192u
+#define NYA_MODEL_VISION_72X48_MACS 653248u
+
+#endif /* NYA_MODEL_VISION_72X48_H */

@@ -15,15 +15,17 @@ import math
 
 import numpy as np
 
-from .bench import rgb_to_yuv36x24
+from .bench import rgb_to_yuv, rgb_to_yuv36x24  # noqa: F401 (re-export)
 from .pool_sim import (
+    BACKGROUND_STYLES,
     PoolConfig,
     PoolMarker,
+    PoolRing,
     PoolSim,
     SURFACE_NAMES,
     default_line_path,
 )
-from .vision import LINE_COLORS, VisionLabels, labels_to_targets
+from .vision import LINE_COLORS, VISION_OUTPUT_COUNT, VisionLabels, labels_to_targets
 
 WALL_PALETTE = [
     (0.62, 0.74, 0.80),
@@ -59,6 +61,15 @@ MARKER_PALETTE = [
     (0.92, 0.92, 0.92),
     (0.85, 0.25, 0.80),
     (0.10, 0.80, 0.85),
+]
+RING_PALETTE = [
+    (0.98, 0.62, 0.08),
+    (0.96, 0.88, 0.10),
+    (0.10, 0.86, 0.92),
+    (0.16, 0.90, 0.32),
+    (0.95, 0.14, 0.12),
+    (0.94, 0.94, 0.94),
+    (0.90, 0.30, 0.86),
 ]
 
 
@@ -222,6 +233,41 @@ def random_markers(rng: np.random.Generator, cfg: PoolConfig) -> tuple[PoolMarke
     return tuple(markers)
 
 
+def random_rings(
+    rng: np.random.Generator, width: float, length: float, depth: float
+) -> tuple[PoolRing, ...]:
+    """1-2 upright ring/gate targets (or none) for ring-passing training."""
+    if rng.uniform() < 0.18:
+        return ()
+    max_out = min(0.88, width * 0.24, depth * 0.34)
+    if max_out < 0.38:
+        return ()
+    count = 2 if (length > 5.5 and rng.uniform() < 0.22) else 1
+    rings: list[PoolRing] = []
+    for _ in range(count * 4):
+        if len(rings) >= count:
+            break
+        thickness = float(rng.uniform(0.08, 0.16))
+        r_in_max = max_out - thickness
+        if r_in_max < 0.28:
+            continue
+        r_in = float(rng.uniform(0.28, r_in_max))
+        r_out = r_in + thickness
+        xlim = width * 0.5 - r_out - 0.22
+        zmin = r_out + 0.16
+        zmax = depth - 0.16 - r_out
+        if xlim <= 0.05 or zmax <= zmin:
+            continue
+        x = float(rng.uniform(-xlim, xlim))
+        z = float(rng.uniform(zmin, zmax))
+        y = float(rng.uniform(-length * 0.22, length * 0.36))
+        if any(abs(y - r.y) < 1.3 for r in rings):
+            continue
+        color = _jitter(rng, RING_PALETTE[int(rng.integers(0, len(RING_PALETTE)))], 0.03)
+        rings.append(PoolRing(x, y, z, r_in, thickness, color))
+    return tuple(rings)
+
+
 def random_pool_config(rng: np.random.Generator, render_w: int = 120, render_h: int = 90,
                        *, noisy: bool = True) -> PoolConfig:
     width = float(rng.uniform(3.2, 7.5))
@@ -247,6 +293,16 @@ def random_pool_config(rng: np.random.Generator, render_w: int = 120, render_h: 
         visibility = float(rng.uniform(2.4, 16.0))
         noise = float(rng.uniform(0.3, 6.5)) if noisy else 0.0
         blur = float(rng.uniform(0.0, 0.85))
+    # diverse floor/wall materials: checker tiles, plain plaster, stripes, bricks
+    style_weights = np.array([0.25, 0.25, 0.20, 0.30], dtype=np.float64)
+    style_weights /= style_weights.sum()
+    bg_style = BACKGROUND_STYLES[int(rng.choice(len(BACKGROUND_STYLES), p=style_weights))]
+    if rng.uniform() < 0.45:
+        wall_style = BACKGROUND_STYLES[int(rng.integers(0, len(BACKGROUND_STYLES)))]
+    else:
+        wall_style = bg_style
+    pattern_contrast = float(rng.uniform(0.25, 1.25))
+    tile_size = float(rng.uniform(0.18, 0.95))
     cfg = PoolConfig(
         width=width,
         length=length,
@@ -264,7 +320,11 @@ def random_pool_config(rng: np.random.Generator, render_w: int = 120, render_h: 
         vignette=float(rng.uniform(0.0, 0.32)),
         line_width=float(rng.uniform(0.08, 0.20)),
         line_color_name=LINE_COLORS[int(rng.integers(0, len(LINE_COLORS)))],
-        tile_size=float(rng.uniform(0.24, 0.55)),
+        tile_size=tile_size,
+        background_style=bg_style,
+        wall_style=wall_style,
+        pattern_contrast=pattern_contrast,
+        rings=random_rings(rng, width, length, depth),
         water_color=water,
         floor_color=floor,
         wall_color=wall,
@@ -280,6 +340,33 @@ def _sample_robot_pose(rng: np.random.Generator, sim: PoolSim) -> None:
     xmin, xmax = -c.width * 0.5 + 0.3, c.width * 0.5 - 0.3
     ymin, ymax = -c.length * 0.5 + 0.3, c.length * 0.5 - 0.3
     z = float(rng.uniform(0.24, max(0.26, c.depth - 0.12)))
+    if c.rings and rng.uniform() < 0.72:
+        # face a ring/gate from a random distance, lateral and height offset
+        ring = c.rings[int(rng.integers(0, len(c.rings)))]
+        if rng.uniform() < 0.35:
+            dist = float(rng.uniform(0.95, 2.2))
+        else:
+            dist = float(rng.uniform(2.2, 5.5))
+        # approach from whichever side of the ring has room inside the pool
+        if ring.y - dist >= ymin:
+            y0 = ring.y - dist
+        elif ring.y + dist <= ymax:
+            y0 = ring.y + dist
+        else:
+            y0 = float(ring.y + (dist if ring.y < 0 else -dist))
+            y0 = float(np.clip(y0, ymin, ymax))
+        lat = float(np.clip(rng.normal(0.0, 0.9), -1.9, 1.9))
+        x0 = float(np.clip(ring.x + lat, -c.width * 0.5 + 0.35, c.width * 0.5 - 0.35))
+        dz = float(rng.uniform(-0.10, 0.80))
+        z0 = float(np.clip(ring.z + dz, 0.24, c.depth - 0.12))
+        bearing = math.degrees(math.atan2(ring.x - x0, ring.y - y0))
+        if rng.uniform() < 0.6:
+            yaw = bearing + float(rng.normal(0.0, 18.0))
+        else:
+            yaw = bearing + float(rng.uniform(-45.0, 45.0))
+        sim.x, sim.y, sim.z, sim.yaw_deg = x0, y0, z0, yaw
+        sim._clamp_robot()
+        return
     path = default_line_path(c)
     near_line = len(path) >= 2 and rng.uniform() < 0.72
     if near_line:
@@ -322,27 +409,31 @@ def _sample_robot_pose(rng: np.random.Generator, sim: PoolSim) -> None:
 
 
 def sample_pool_frame(rng: np.random.Generator, render_w: int = 120,
-                      render_h: int = 90) -> tuple[np.ndarray, VisionLabels]:
-    """One synthetic training sample: (36x24 YUV u8 [H,W,3], labels)."""
+                      render_h: int = 90, *, width: int = 36,
+                      height: int = 24) -> tuple[np.ndarray, VisionLabels]:
+    """One synthetic training sample: (height x width YUV u8 [H,W,3], labels)."""
     cfg = random_pool_config(rng, render_w, render_h)
     sim = PoolSim(cfg, seed=int(rng.integers(0, 1_000_000_000)))
     sim.time = float(rng.uniform(0.0, 8.0))
     _sample_robot_pose(rng, sim)
     rgb = sim.render()
-    yuv = rgb_to_yuv36x24(rgb)
+    yuv = rgb_to_yuv(rgb, width, height)
     labels = sim.vision_labels()
     return yuv, labels
 
 
 def generate_pool_dataset(n: int, seed: int, render_w: int = 120,
-                          render_h: int = 90):
-    """Returns (frames NCHW u8 [N,3,24,36], labels list, targets [N,26])."""
+                          render_h: int = 90, *, width: int = 36,
+                          height: int = 24):
+    """Returns (frames NCHW u8 [N,3,H,W], labels list, targets [N,30])."""
     rng = np.random.default_rng(seed)
-    frames = np.empty((n, 3, 24, 36), dtype=np.uint8)
-    targets = np.empty((n, 26), dtype=np.float32)
+    frames = np.empty((n, 3, height, width), dtype=np.uint8)
+    targets = np.empty((n, VISION_OUTPUT_COUNT), dtype=np.float32)
     labels: list[VisionLabels] = []
     for i in range(n):
-        yuv, lab = sample_pool_frame(rng, render_w, render_h)
+        yuv, lab = sample_pool_frame(
+            rng, render_w, render_h, width=width, height=height
+        )
         frames[i] = yuv.transpose(2, 0, 1)
         targets[i] = labels_to_targets(lab)
         labels.append(lab)

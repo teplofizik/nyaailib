@@ -66,17 +66,17 @@ static void test_metadata(void)
     CHECK(m->name != NULL && strcmp(m->name, "vision_36x24") == 0);
     CHECK(m->arena_bytes == NYA_MODEL_VISION_36X24_ARENA_BYTES);
     CHECK(m->arena_bytes > 0u && m->arena_bytes < 16u * 1024u);
-    CHECK(NYA_MODEL_VISION_36X24_MACS == 144552u);
+    CHECK(NYA_MODEL_VISION_36X24_MACS == 167272u);
     CHECK(NYA_MODEL_VISION_36X24_MACS <= 200000u);
     CHECK(NYA_MODEL_VISION_36X24_INPUT_COUNT == 24u * 36u * 3u);
-    CHECK(NYA_MODEL_VISION_36X24_OUTPUT_COUNT == 26u);
+    CHECK(NYA_MODEL_VISION_36X24_OUTPUT_COUNT == 30u);
     CHECK(m->input < m->tensor_count && m->output < m->tensor_count);
     in_t = &m->tensors[m->input];
     out_t = &m->tensors[m->output];
     CHECK(in_t->rank == 3u && in_t->shape[0] == 24u && in_t->shape[1] == 36u &&
           in_t->shape[2] == 3u);
     CHECK(in_t->dtype == NYA_DTYPE_U8);
-    CHECK(out_t->rank == 1u && out_t->shape[0] == 26u);
+    CHECK(out_t->rank == 1u && out_t->shape[0] == 30u);
     CHECK(out_t->dtype == NYA_DTYPE_U8);
     CHECK(m->node_count > 0u);
 }

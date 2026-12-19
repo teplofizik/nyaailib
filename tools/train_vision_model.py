@@ -63,7 +63,13 @@ from nya.vision import (  # noqa: E402
     OUTPUT_LINE_COLOR_START,
     OUTPUT_LINE_OFFSET,
     OUTPUT_LINE_PRESENT,
+    OUTPUT_RING_DX,
+    OUTPUT_RING_DY,
+    OUTPUT_RING_PRESENT,
+    OUTPUT_RING_RADIUS,
+    OUTPUT_RING_START,
     OUTPUT_ZONES_START,
+    RING_OUTPUT_COUNT,
     VISION_OUTPUT_COUNT,
     ZONE_COUNT,
     labels_to_targets,
@@ -83,6 +89,13 @@ C_LINE_HIDDEN = 24
 LINE_COLS = FRAME_W // 2   # 18 columns at stride 2
 LINE_ROWS = FRAME_H // 2   # 12 rows at stride 2
 LINE_FLAT = LINE_COLS * C_LINE  # 216
+C_RING_FEAT = 4
+C_RING_HIDDEN = 16
+RING_COL_FLAT = LINE_COLS * C_RING_FEAT  # 18 columns x 4 = 72
+RING_ROW_FLAT = LINE_ROWS * C_RING_FEAT  # 12 rows x 4 = 48
+RING_FLAT = RING_COL_FLAT + RING_ROW_FLAT  # 120
+ZONE_K_H = (FRAME_H // 4) // 3  # 2 for 24x36, 4 for 48x72
+ZONE_K_W = (FRAME_W // 4) // 3  # 3 for 24x36, 6 for 48x72
 
 
 def _q(dtype: str, scale: float, zp: int = 0) -> AffineQuant:
@@ -94,14 +107,18 @@ def _round_half_away_np(x: np.ndarray) -> np.ndarray:
     return np.where(x >= 0.0, np.floor(x + 0.5), -np.floor(-x + 0.5)).astype(np.int64)
 
 
-def generate_dataset(n: int, seed: int, pool_fraction: float = 0.0):
+def generate_dataset(n: int, seed: int, pool_fraction: float = 0.0,
+                     *, width: int | None = None, height: int | None = None,
+                     render_w: int = 120, render_h: int = 90):
     """Builds n samples: a `pool_fraction` share from the 3D pool simulator,
     the rest from the 2D synthetic sticker/line scenes.
 
     Returns (frames NCHW, labels, targets, domains) with domains 1=pool, 0=2D.
     """
+    width = FRAME_W if width is None else int(width)
+    height = FRAME_H if height is None else int(height)
     rng = np.random.default_rng(seed)
-    frames = np.empty((n, 3, FRAME_H, FRAME_W), dtype=np.uint8)
+    frames = np.empty((n, 3, height, width), dtype=np.uint8)
     labels = []
     targets = np.empty((n, VISION_OUTPUT_COUNT), dtype=np.float32)
     domains = np.zeros(n, dtype=np.int8)
@@ -111,9 +128,13 @@ def generate_dataset(n: int, seed: int, pool_fraction: float = 0.0):
         domains[split.choice(n, size=min(n, n_pool), replace=False)] = 1
     for i in range(n):
         if domains[i] == 1:
-            frame_nhwc, lab = sample_pool_frame(rng)
+            frame_nhwc, lab = sample_pool_frame(
+                rng, render_w, render_h, width=width, height=height
+            )
         else:
-            frame_nhwc, lab = sample_random_scene(rng, augment=True)
+            frame_nhwc, lab = sample_random_scene(
+                rng, augment=True, height=height, width=width
+            )
         frames[i] = frame_nhwc.transpose(2, 0, 1)
         labels.append(lab)
         targets[i] = labels_to_targets(lab)
@@ -121,7 +142,7 @@ def generate_dataset(n: int, seed: int, pool_fraction: float = 0.0):
 
 
 def _eval_metrics(preds: np.ndarray, eval_y: np.ndarray) -> dict:
-    """Prediction metrics for decoded probabilities (N, 26) vs targets."""
+    """Prediction metrics for decoded probabilities (N, 30) vs targets."""
     line_present_true = eval_y[:, OUTPUT_LINE_PRESENT] > 0.5
     line_present_pred = preds[:, OUTPUT_LINE_PRESENT] >= 0.5
     present_acc = float(np.mean(line_present_true == line_present_pred))
@@ -141,8 +162,8 @@ def _eval_metrics(preds: np.ndarray, eval_y: np.ndarray) -> dict:
         else 0.0
     )
 
-    tz = eval_y[:, OUTPUT_ZONES_START:].reshape(-1, ZONE_COUNT, 2)
-    pz = preds[:, OUTPUT_ZONES_START:].reshape(-1, ZONE_COUNT, 2)
+    tz = eval_y[:, OUTPUT_ZONES_START:OUTPUT_RING_START].reshape(-1, ZONE_COUNT, 2)
+    pz = preds[:, OUTPUT_ZONES_START:OUTPUT_RING_START].reshape(-1, ZONE_COUNT, 2)
     tgt_int = tz[:, :, 0]
     pred_int = pz[:, :, 0]
     int_acc = float(np.mean((pred_int >= 0.5) == (tgt_int >= 0.5)))
@@ -153,6 +174,25 @@ def _eval_metrics(preds: np.ndarray, eval_y: np.ndarray) -> dict:
     recall = tp / max(tp + fn, 1.0)
     size_mae = float(np.mean(np.abs(pz[:, :, 1] - tz[:, :, 1])))
     overall_mae = float(np.mean(np.abs(preds - eval_y)))
+
+    ring_true = eval_y[:, OUTPUT_RING_PRESENT] > 0.5
+    ring_pred = preds[:, OUTPUT_RING_PRESENT] >= 0.5
+    ring_present_acc = float(np.mean(ring_true == ring_pred))
+    if np.any(ring_true):
+        pdx = 2.0 * preds[ring_true, OUTPUT_RING_DX] - 1.0
+        tdx = 2.0 * eval_y[ring_true, OUTPUT_RING_DX] - 1.0
+        pdy = 2.0 * preds[ring_true, OUTPUT_RING_DY] - 1.0
+        tdy = 2.0 * eval_y[ring_true, OUTPUT_RING_DY] - 1.0
+        ring_dx_mae = float(np.mean(np.abs(pdx - tdx)))
+        ring_dy_mae = float(np.mean(np.abs(pdy - tdy)))
+        ring_radius_mae = float(
+            np.mean(np.abs(
+                preds[ring_true, OUTPUT_RING_RADIUS]
+                - eval_y[ring_true, OUTPUT_RING_RADIUS]
+            ))
+        )
+    else:
+        ring_dx_mae = ring_dy_mae = ring_radius_mae = 0.0
     return {
         "line_present_acc": present_acc,
         "line_color_acc": color_acc,
@@ -161,6 +201,10 @@ def _eval_metrics(preds: np.ndarray, eval_y: np.ndarray) -> dict:
         "zone_interest_precision": precision,
         "zone_interest_recall": recall,
         "zone_size_mae": size_mae,
+        "ring_present_acc": ring_present_acc,
+        "ring_dx_mae": ring_dx_mae,
+        "ring_dy_mae": ring_dy_mae,
+        "ring_radius_mae": ring_radius_mae,
         "overall_mae": overall_mae,
     }
 
@@ -177,9 +221,88 @@ def _same_pad4(in_h, in_w, kh, kw, sh, sw):
     return (pad_left, pad_right, pad_top, pad_bottom)
 
 
+def _load_init_from_spec(spec_path, W, B, device):
+    """Warm-starts PyTorch parameters from an exported quantized graph spec.
+
+    Supports the 9-layer base spec (stage 1: backbone + line + zones), the
+    previous 13-layer ring-head spec (per-column/row features + dense 16->4
+    output: presence/radius rows are reused) and the current 16-layer spec
+    (all layers).  Weights are dequantized with their per-output-channel
+    scales, biases with weight_scale * input_activation_scale.
+    """
+    import torch
+
+    z = np.load(spec_path, allow_pickle=False)
+    meta = json.loads(str(z["__meta__"]))
+    tensors = {t["name"]: t for t in meta["tensors"]}
+    base_kinds = [
+        "conv2d", "depthwise_conv2d", "conv2d", "depthwise_conv2d", "conv2d",
+        "conv2d", "conv2d", "dense", "dense",
+    ]
+    old_ring_kinds = ["conv2d", "conv2d", "dense", "dense"]
+    weighted = [op for op in meta["ops"] if op.get("weights") is not None]
+    kinds = [op["kind"] for op in weighted]
+    if len(kinds) < len(base_kinds) or kinds[: len(base_kinds)] != base_kinds:
+        raise ValueError(f"{spec_path}: unsupported graph ops for warm start")
+    if len(W) < len(base_kinds):
+        raise ValueError("warm start layout mismatch")
+
+    def layer_weights(l, op):
+        prefix = str(op["weights"])[: -len("_weights")]
+        wq = z[f"{prefix}_weights"].astype(np.float64)
+        scales = z[f"{prefix}_weight_scales"].astype(np.float64)
+        bq = z[f"{prefix}_bias"].astype(np.float64)
+        in_name = op["inputs"][0]
+        in_scale = float(tensors[in_name]["q"][1])
+        shape = [scales.shape[0]] + [1] * (wq.ndim - 1)
+        wf = wq * scales.reshape(*shape)
+        bf = bq * scales * in_scale
+        if tuple(wf.shape) != tuple(W[l].shape):
+            raise ValueError(f"warm start layer {l}: shape {wf.shape} != {tuple(W[l].shape)}")
+        if tuple(bf.shape) != tuple(B[l].shape):
+            raise ValueError(f"warm start layer {l}: bias shape mismatch")
+        return wf, bf
+
+    def copy_layer(l, wf, bf):
+        with torch.no_grad():
+            W[l].data.copy_(torch.as_tensor(wf, dtype=torch.float32, device=device))
+            B[l].data.copy_(torch.as_tensor(bf, dtype=torch.float32, device=device))
+
+    if len(weighted) >= len(base_kinds):
+        for l, op in enumerate(weighted[: len(W)]):
+            try:
+                wf, bf = layer_weights(l, op)
+            except ValueError:
+                continue
+            copy_layer(l, wf, bf)
+    else:
+        for l, op in enumerate(weighted[: min(len(W), len(base_kinds))]):
+            wf, bf = layer_weights(l, op)
+            copy_layer(l, wf, bf)
+
+
 def train(args) -> dict:
     import torch
     import torch.nn.functional as F
+
+    global FRAME_H, FRAME_W, MODEL_NAME
+    global LINE_COLS, LINE_ROWS, LINE_FLAT
+    global RING_COL_FLAT, RING_ROW_FLAT, RING_FLAT, ZONE_K_H, ZONE_K_W
+    FRAME_W = int(getattr(args, "width", 36))
+    FRAME_H = int(getattr(args, "height", 24))
+    if FRAME_W % 12 or FRAME_H % 12 or FRAME_W < 12 or FRAME_H < 12:
+        raise ValueError("width and height must be positive multiples of 12")
+    MODEL_NAME = str(getattr(args, "name", "") or f"vision_{FRAME_W}x{FRAME_H}")
+    LINE_COLS = FRAME_W // 2
+    LINE_ROWS = FRAME_H // 2
+    LINE_FLAT = LINE_COLS * C_LINE
+    RING_COL_FLAT = LINE_COLS * C_RING_FEAT
+    RING_ROW_FLAT = LINE_ROWS * C_RING_FEAT
+    RING_FLAT = RING_COL_FLAT + RING_ROW_FLAT
+    ZONE_K_H = (FRAME_H // 4) // 3
+    ZONE_K_W = (FRAME_W // 4) // 3
+    render_w = int(getattr(args, "render_width", 120))
+    render_h = int(getattr(args, "render_height", 90))
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -188,10 +311,12 @@ def train(args) -> dict:
     # ---- dataset -----------------------------------------------------------
     t0 = time.time()
     train_frames, _, train_targets, train_dom = generate_dataset(
-        args.train_samples, args.seed, args.pool_fraction
+        args.train_samples, args.seed, args.pool_fraction,
+        width=FRAME_W, height=FRAME_H, render_w=render_w, render_h=render_h,
     )
     val_frames, val_labels, val_targets, val_dom = generate_dataset(
-        args.val_samples, args.seed + 1, args.pool_fraction
+        args.val_samples, args.seed + 1, args.pool_fraction,
+        width=FRAME_W, height=FRAME_H, render_w=render_w, render_h=render_h,
     )
     print(
         f"dataset: train={len(train_frames)} (pool {int(train_dom.sum())}) "
@@ -225,12 +350,34 @@ def train(args) -> dict:
         init_w((C_LINE, LINE_ROWS, 1, C_CONV1), LINE_ROWS * C_CONV1),  # 6 line conv
         init_w((C_LINE_HIDDEN, LINE_FLAT), LINE_FLAT),  # 7 line hidden
         init_w((8, C_LINE_HIDDEN), C_LINE_HIDDEN, True),  # 8 line dense
+        init_w((C_RING_FEAT, LINE_ROWS, 1, C_CONV1), LINE_ROWS * C_CONV1),  # 9 ring col conv
+        init_w((C_RING_FEAT, 1, LINE_COLS, C_CONV1), LINE_COLS * C_CONV1),  # 10 ring row conv
+        init_w((C_RING_HIDDEN, RING_FLAT), RING_FLAT),                      # 11 ring hidden
+        init_w((RING_OUTPUT_COUNT, C_RING_HIDDEN), C_RING_HIDDEN, True),    # 12 ring out
     ]
     B = [
         torch.nn.Parameter(torch.zeros(n, device=device))
-        for n in (C_CONV1, C_CONV1, C_PW1, C_PW1, C_PW2, 2, C_LINE, C_LINE_HIDDEN, 8)
+        for n in (C_CONV1, C_CONV1, C_PW1, C_PW1, C_PW2, 2, C_LINE, C_LINE_HIDDEN, 8,
+                  C_RING_FEAT, C_RING_FEAT, C_RING_HIDDEN, RING_OUTPUT_COUNT)
     ]
     params = [*W, *B]
+    init_from = getattr(args, "init_from", None)
+    if init_from in (None, "", "none", "None"):
+        init_from = None
+    elif init_from == "auto":
+        default_init = (
+            TOOLS_DIR.parent / "models" / "vision" / "vision_36x24_stage1_spec.npz"
+        )
+        if FRAME_H == 24 and FRAME_W == 36 and default_init.exists():
+            init_from = str(default_init)
+        else:
+            print("warm start: auto is only available for 36x24; training from scratch")
+            init_from = None
+    if init_from:
+        _load_init_from_spec(init_from, W, B, device)
+        print(f"warm start: initialized from {init_from}")
+    else:
+        print("training from scratch (scratch init)")
 
     def forward_float(x, with_parts=False):
         p1 = F.conv2d(F.pad(x, pads1), W[0].permute(0, 3, 1, 2), B[0], stride=2)
@@ -247,7 +394,8 @@ def train(args) -> dict:
         a4 = F.relu(p4)
         p5 = F.conv2d(a4, W[4].permute(0, 3, 1, 2), B[4], stride=1)
         a5 = F.relu(p5)
-        pool = F.avg_pool2d(a5, kernel_size=(2, 3), stride=(2, 3))
+        pool = F.avg_pool2d(a5, kernel_size=(ZONE_K_H, ZONE_K_W),
+                            stride=(ZONE_K_H, ZONE_K_W))
         pz = F.conv2d(pool, W[5].permute(0, 3, 1, 2), B[5])
         zone = torch.sigmoid(pz)
         pl = F.conv2d(a1, W[6].permute(0, 3, 1, 2), B[6])
@@ -258,25 +406,43 @@ def train(args) -> dict:
         pln = F.linear(ah, W[8], B[8])
         line = torch.sigmoid(pln)
         zone_flat = zone.permute(0, 2, 3, 1).reshape(-1, 2 * ZONE_COUNT)
-        out = torch.cat([line, zone_flat], dim=1)
+        prc = F.conv2d(a1, W[9].permute(0, 3, 1, 2), B[9], stride=1)
+        arc = F.relu(prc)                                   # (N, 4, 1, 18) per-column
+        prr = F.conv2d(a1, W[10].permute(0, 3, 1, 2), B[10], stride=1)
+        arr = F.relu(prr)                                   # (N, 4, 12, 1) per-row
+        ring_flat = torch.cat([
+            arc.permute(0, 2, 3, 1).reshape(-1, RING_COL_FLAT),
+            arr.permute(0, 2, 3, 1).reshape(-1, RING_ROW_FLAT),
+        ], dim=1)
+        prh = F.linear(ring_flat, W[11], B[11])
+        arh = F.relu(prh)
+        prl = F.linear(arh, W[12], B[12])
+        ring = torch.sigmoid(prl)
+        out = torch.cat([line, zone_flat, ring], dim=1)
         if with_parts:
-            return out, [p1, p2, p3, p4, p5, pz, pl, ph, pln]
+            return out, [p1, p2, p3, p4, p5, pz, pl, ph, pln, prc, prr, prh, prl]
         return out
 
     def compute_loss(out, targets):
         pred_off = out[:, OUTPUT_LINE_OFFSET]
         pred_pres = out[:, OUTPUT_LINE_PRESENT]
         pred_col = out[:, OUTPUT_LINE_COLOR_START : OUTPUT_LINE_COLOR_START + LINE_COLOR_COUNT]
-        zones = out[:, OUTPUT_ZONES_START:].reshape(-1, ZONE_COUNT, 2)
+        zones = out[:, OUTPUT_ZONES_START:OUTPUT_RING_START].reshape(-1, ZONE_COUNT, 2)
         pred_int = zones[:, :, 0]
         pred_size = zones[:, :, 1]
 
         tgt_off = targets[:, OUTPUT_LINE_OFFSET]
         tgt_pres = targets[:, OUTPUT_LINE_PRESENT]
         tgt_col = targets[:, OUTPUT_LINE_COLOR_START : OUTPUT_LINE_COLOR_START + LINE_COLOR_COUNT]
-        tz = targets[:, OUTPUT_ZONES_START:].reshape(-1, ZONE_COUNT, 2)
+        tz = targets[:, OUTPUT_ZONES_START:OUTPUT_RING_START].reshape(-1, ZONE_COUNT, 2)
         tgt_int = tz[:, :, 0]
         tgt_size = tz[:, :, 1]
+        ring_out = out[:, OUTPUT_RING_START:OUTPUT_RING_START + RING_OUTPUT_COUNT]
+        ring_tgt = targets[:, OUTPUT_RING_START:OUTPUT_RING_START + RING_OUTPUT_COUNT]
+        pred_rpres = ring_out[:, 0]
+        tgt_rpres = ring_tgt[:, 0]
+        pred_rgeo = ring_out[:, 1:4]
+        tgt_rgeo = ring_tgt[:, 1:4]
 
         eps = 1e-4
 
@@ -296,12 +462,20 @@ def train(args) -> dict:
         loss_int = bce(pred_int, tgt_int, pos_weight=2.0)
         loss_size = torch.mean((pred_size - tgt_size) ** 2)
         loss_off = torch.sum(((pred_off - tgt_off) ** 2) * tgt_pres) / tgt_pres.sum().clamp(min=1.0)
+        loss_rpres = bce(pred_rpres, tgt_rpres, pos_weight=2.5)
+        rmask = tgt_rpres > 0.5
+        if rmask.any():
+            loss_rgeo = torch.mean((pred_rgeo[rmask] - tgt_rgeo[rmask]) ** 2)
+        else:
+            loss_rgeo = pred_rgeo.sum() * 0.0
         return (
             2.0 * loss_pres
             + args.color_weight * loss_col
             + 1.5 * loss_int
             + 1.5 * loss_size
             + 2.0 * loss_off
+            + 2.5 * loss_rpres
+            + args.ring_weight * loss_rgeo
         )
 
     def batches(x, y, batch_size, shuffle):
@@ -351,38 +525,51 @@ def train(args) -> dict:
     print(f"float model: best val loss {float_val_loss:.4f} ({time.time() - t0:.1f}s)")
 
     # ---- 2. calibration ----------------------------------------------------
-    hidden_count = 7  # a1..a5 grids + line conv relu grid + line hidden grid
-    max_pos = [0.0] * hidden_count
-    max_abs = [0.0, 0.0]
+    hidden_count = 9  # a1..a5 grids + line feat/hidden + ring col/row relu + ring hidden
+    hidden_max = [0.0] * 9
+    ring_feat_max = 0.0
+    max_abs = [0.0, 0.0, 0.0]  # zone logits, line logits, ring logits
     with torch.no_grad():
         n_cal = min(1500, x_tr_full.shape[0])
         for xb, _ in batches(x_tr_full[:n_cal], y_tr_full[:n_cal], args.batch_size, False):
             _, parts = forward_float(xb, with_parts=True)
-            p1, p2, p3, p4, p5, pz, pl, ph, pln = parts
-            for k, t in enumerate((p1, p2, p3, p4, p5, pl, ph)):
-                max_pos[k] = max(max_pos[k], float(torch.relu(t).max().item()))
+            p1, p2, p3, p4, p5, pz, pl, ph, pln, prc, prr, prh, prl = parts
+            for k, t in enumerate((p1, p2, p3, p4, p5, pl, ph, prh)):
+                hidden_max[k if k < 7 else 8] = max(
+                    hidden_max[k if k < 7 else 8], float(torch.relu(t).max().item())
+                )
+            ring_feat_max = max(
+                ring_feat_max,
+                float(torch.relu(prc).max().item()),
+                float(torch.relu(prr).max().item()),
+            )
             max_abs[0] = max(max_abs[0], float(pz.abs().max().item()))
             max_abs[1] = max(max_abs[1], float(pln.abs().max().item()))
+            max_abs[2] = max(max_abs[2], float(prl.abs().max().item()))
 
+    hidden_max[7] = ring_feat_max
     hidden_scales = []
     for k in range(hidden_count):
-        span = min(max(max_pos[k] * 1.10, 0.02), HIDDEN_CAP)
+        span = min(max(hidden_max[k] * 1.10, 0.02), HIDDEN_CAP)
         hidden_scales.append(float(span / 255.0))
     zone_logit_scale = float(min(max(max_abs[0] * 1.10, 0.5), LOGIT_CAP) / 127.0)
     line_logit_scale = float(min(max(max_abs[1] * 1.10, 0.5), LOGIT_CAP) / 127.0)
-    h1, h2, h3, h4, h5, h6, h7 = hidden_scales
+    ring_logit_scale = float(min(max(max_abs[2] * 1.10, 0.5), LOGIT_CAP) / 127.0)
+    h1, h2, h3, h4, h5, h6, h7, h8, h9 = hidden_scales
     print(
         f"calibration: hidden_scales={[round(s, 5) for s in hidden_scales]} "
-        f"zone_logit_scale={zone_logit_scale:.5f} line_logit_scale={line_logit_scale:.5f}"
+        f"zone_logit_scale={zone_logit_scale:.5f} line_logit_scale={line_logit_scale:.5f} "
+        f"ring_logit_scale={ring_logit_scale:.5f}"
     )
 
-    # scale index map for layers 0..8
-    # (line conv takes conv1_relu, so its input grid is h1, not h5)
-    in_scales = [INPUT_SCALE, h1, h2, h3, h4, h5, h1, h6, h7]
-    out_scales = [h1, h2, h3, h4, h5, zone_logit_scale, h6, h7, line_logit_scale]
+    # scale index map for layers 0..12
+    # (line/ring convs take conv1_relu -> h1; ring col/row share h8)
+    in_scales = [INPUT_SCALE, h1, h2, h3, h4, h5, h1, h6, h7, h1, h1, h8, h9]
+    out_scales = [h1, h2, h3, h4, h5, zone_logit_scale, h6, h7, line_logit_scale,
+                  h8, h8, h9, ring_logit_scale]
     w_scales: list[np.ndarray] = []
     b_scales: list[np.ndarray] = []
-    for l in range(9):
+    for l in range(len(W)):
         w_cpu = W[l].detach().cpu().numpy().astype(np.float64)
         flat = w_cpu.reshape(w_cpu.shape[0], -1)
         ws = np.maximum(np.abs(flat).max(axis=1) / 127.0, 1e-6).astype(np.float64)
@@ -441,7 +628,8 @@ def train(args) -> dict:
         p5 = F.conv2d(a4, fq_w(W[4], _ws_t(4)).permute(0, 3, 1, 2), fq_b(B[4], _bs_t(4)))
         a5 = fq(p5, out_scale_t[4], 0.0, 0.0, 255.0)
 
-        pool = F.avg_pool2d(a5, kernel_size=(2, 3), stride=(2, 3))
+        pool = F.avg_pool2d(a5, kernel_size=(ZONE_K_H, ZONE_K_W),
+                            stride=(ZONE_K_H, ZONE_K_W))
         pool = fq(pool, out_scale_t[4], 0.0, 0.0, 255.0)
         pz = F.conv2d(
             pool, fq_w(W[5], _ws_t(5)).permute(0, 3, 1, 2), fq_b(B[5], _bs_t(5))
@@ -460,7 +648,24 @@ def train(args) -> dict:
         plnq = fq(pln, out_scale_t[8], 0.0, -128.0, 127.0)
         line = fq(torch.sigmoid(plnq), prob_scale_t, 0.0, 0.0, 255.0)
         zone_flat = zone.permute(0, 2, 3, 1).reshape(-1, 2 * ZONE_COUNT)
-        return torch.cat([line, zone_flat], dim=1)
+        prc = F.conv2d(
+            a1, fq_w(W[9], _ws_t(9)).permute(0, 3, 1, 2), fq_b(B[9], _bs_t(9)), stride=1
+        )
+        arc = fq(prc, out_scale_t[9], 0.0, 0.0, 255.0)
+        prr = F.conv2d(
+            a1, fq_w(W[10], _ws_t(10)).permute(0, 3, 1, 2), fq_b(B[10], _bs_t(10)), stride=1
+        )
+        arr = fq(prr, out_scale_t[10], 0.0, 0.0, 255.0)
+        ring_flat = torch.cat([
+            arc.permute(0, 2, 3, 1).reshape(-1, RING_COL_FLAT),
+            arr.permute(0, 2, 3, 1).reshape(-1, RING_ROW_FLAT),
+        ], dim=1)
+        prh = F.linear(ring_flat, fq_w(W[11], _ws_t(11)), fq_b(B[11], _bs_t(11)))
+        arh = fq(prh, out_scale_t[11], 0.0, 0.0, 255.0)
+        prl = F.linear(arh, fq_w(W[12], _ws_t(12)), fq_b(B[12], _bs_t(12)))
+        prlq = fq(prl, out_scale_t[12], 0.0, -128.0, 127.0)
+        ring = fq(torch.sigmoid(prlq), prob_scale_t, 0.0, 0.0, 255.0)
+        return torch.cat([line, zone_flat, ring], dim=1)
 
     # ---- 3. QAT fine-tuning ------------------------------------------------
     qat_start = eval_loss(forward_qat)
@@ -493,7 +698,7 @@ def train(args) -> dict:
     # ---- 4. quantize parameters -> GraphModelBuilder ----------------------
     w_q: list[np.ndarray] = []
     b_q: list[np.ndarray] = []
-    for l in range(9):
+    for l in range(len(W)):
         Wnp = W[l].detach().cpu().numpy().astype(np.float64)
         Bnp = B[l].detach().cpu().numpy().astype(np.float64)
         ws = w_scales[l]
@@ -506,9 +711,10 @@ def train(args) -> dict:
         b_q.append(bqi.astype(np.int32))
 
     q_in = _q("u8", INPUT_SCALE)
-    q_h1, q_h2, q_h3, q_h4, q_h5, q_h6, q_h7 = (_q("u8", s) for s in hidden_scales)
+    q_h1, q_h2, q_h3, q_h4, q_h5, q_h6, q_h7, q_h8, q_h9 = (_q("u8", s) for s in hidden_scales)
     q_zlogit = _q("s8", zone_logit_scale)
     q_llogit = _q("s8", line_logit_scale)
+    q_rlogit = _q("s8", ring_logit_scale)
     q_prob = _q("u8", 1.0 / 255.0)
 
     b = GraphModelBuilder(MODEL_NAME, (FRAME_H, FRAME_W, 3), q_in)
@@ -525,7 +731,8 @@ def train(args) -> dict:
     b.conv2d("dw2_relu", "pw2", w_q[4], w_scales[4], q_h5, stride=1, padding="valid", bias=b_q[4])
     b.activation("pw2", "pw2_relu", "relu")
     # zone head
-    b.avg_pool2d("pw2_relu", "zone_pool", kernel=(2, 3), stride=(2, 3), padding="valid")
+    b.avg_pool2d("pw2_relu", "zone_pool", kernel=(ZONE_K_H, ZONE_K_W),
+                 stride=(ZONE_K_H, ZONE_K_W), padding="valid")
     b.conv2d("zone_pool", "zone_logits", w_q[5], w_scales[5], q_zlogit, stride=1, padding="valid",
              bias=b_q[5])
     b.activation("zone_logits", "zone_prob", "sigmoid", q_prob)
@@ -539,7 +746,22 @@ def train(args) -> dict:
     b.activation("line_hidden", "line_hidden_relu", "relu")
     b.dense("line_hidden_relu", "line_logits", w_q[8], w_scales[8], q_llogit, bias=b_q[8])
     b.activation("line_logits", "line_out", "sigmoid", q_prob)
-    b.concat(["line_out", "zone_flat"], "out")
+    # ring/gate head: per-column and per-row spatial features at stride 2
+    b.conv2d("conv1_relu", "ring_col", w_q[9], w_scales[9], q_h8, stride=1, padding="valid",
+             bias=b_q[9])
+    b.activation("ring_col", "ring_col_relu", "relu")
+    b.conv2d("conv1_relu", "ring_row", w_q[10], w_scales[10], q_h8, stride=1, padding="valid",
+             bias=b_q[10])
+    b.activation("ring_row", "ring_row_relu", "relu")
+    b.reshape("ring_col_relu", "ring_col_flat", (RING_COL_FLAT,))
+    b.reshape("ring_row_relu", "ring_row_flat", (RING_ROW_FLAT,))
+    b.concat(["ring_col_flat", "ring_row_flat"], "ring_flat")
+    b.dense("ring_flat", "ring_hidden", w_q[11], w_scales[11], q_h9, bias=b_q[11])
+    b.activation("ring_hidden", "ring_hidden_relu", "relu")
+    b.dense("ring_hidden_relu", "ring_logits", w_q[12], w_scales[12], q_rlogit, bias=b_q[12])
+    b.activation("ring_logits", "ring_out", "sigmoid", q_prob)
+    b.concat(["line_out", "zone_flat"], "line_zones_out")
+    b.concat(["line_zones_out", "ring_out"], "out")
     compiled = compile_graph(b)
 
     # ---- 5. evaluate the bit-exact compiled model -------------------------
@@ -580,12 +802,21 @@ def train(args) -> dict:
             "pw1": f"1x1 {C_CONV1}->{C_PW1} +relu",
             "dw2": f"3x3 s1 {C_PW1} depthwise same+relu",
             "pw2": f"1x1 {C_PW1}->{C_PW2} +relu",
-            "zone_head": f"avgpool 2x3 s2x3 -> 1x1 {C_PW2}->2 -> sigmoid -> reshape {2 * ZONE_COUNT}",
+            "zone_head": (
+                f"avgpool {ZONE_K_H}x{ZONE_K_W} s{ZONE_K_H}x{ZONE_K_W} -> "
+                f"1x1 {C_PW2}->2 -> sigmoid -> reshape {2 * ZONE_COUNT}"
+            ),
             "line_head": (
                 f"conv 12x1 {C_CONV1}->{C_LINE} -> relu -> reshape {LINE_FLAT} -> "
                 f"dense {LINE_FLAT}->{C_LINE_HIDDEN} -> relu -> dense {C_LINE_HIDDEN}->8 -> sigmoid"
             ),
-            "output": "concat(line[8], zones[18]) = 26",
+            "ring_head": (
+                f"conv {LINE_ROWS}x1 {C_CONV1}->{C_RING_FEAT} + conv 1x{LINE_COLS} "
+                f"{C_CONV1}->{C_RING_FEAT} (valid, stride 2 features) -> relu -> "
+                f"reshape {RING_COL_FLAT}+{RING_ROW_FLAT} -> dense {RING_FLAT}->{C_RING_HIDDEN} "
+                f"-> relu -> dense {C_RING_HIDDEN}->{RING_OUTPUT_COUNT} -> sigmoid"
+            ),
+            "output": "concat(line[8], zones[18], ring[4]) = 30",
         },
         "samples": {
             "train": int(args.train_samples),
@@ -607,6 +838,7 @@ def train(args) -> dict:
             "hidden_u8": hidden_scales,
             "zone_logit_s8": zone_logit_scale,
             "line_logit_s8": line_logit_scale,
+            "ring_logit_s8": ring_logit_scale,
             "output_prob_u8": 1.0 / 255.0,
         },
         "macs": int(compiled.macs),
@@ -622,6 +854,10 @@ def train(args) -> dict:
         "zone_interest_precision",
         "zone_interest_recall",
         "zone_size_mae",
+        "ring_present_acc",
+        "ring_dx_mae",
+        "ring_dy_mae",
+        "ring_radius_mae",
         "overall_mae",
     ):
         line = f"  {k:26s} {metrics['metrics'][k]:.4f}"
@@ -638,13 +874,16 @@ def train(args) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     save_graph_model(b, out_dir / f"{MODEL_NAME}_spec.npz")
     write_c_model(compiled, out_dir)
-    (out_dir / "metrics.json").write_text(
+    metrics_path = out_dir / (
+        "metrics.json" if MODEL_NAME == "vision_36x24" else f"{MODEL_NAME}_metrics.json"
+    )
+    metrics_path.write_text(
         json.dumps(metrics, indent=2) + "\n", encoding="utf-8", newline="\n"
     )
     print(f"wrote {out_dir / f'{MODEL_NAME}_spec.npz'}")
     print(f"wrote {out_dir / MODEL_NAME}.c")
     print(f"wrote {out_dir / MODEL_NAME}.h")
-    print(f"wrote {out_dir / 'metrics.json'}")
+    print(f"wrote {metrics_path}")
     return metrics
 
 
@@ -654,18 +893,35 @@ def parse_args(argv=None):
     p.add_argument("--out-dir", default=str(default_out))
     p.add_argument("--device", default="cpu", help="cpu (or cuda if your torch build supports it)")
     p.add_argument("--seed", type=int, default=20261220)
+    p.add_argument("--width", type=int, default=36,
+                   help="model input width (multiple of 12; ESP32-CAM uses 36)")
+    # --width/--height multiple-of-12 requirement is enforced in train()
+    p.add_argument("--height", type=int, default=24,
+                   help="model input height (multiple of 12; ESP32-CAM uses 24)")
+    p.add_argument("--name", default="",
+                   help="model name (default vision_<width>x<height>)")
+    p.add_argument("--render-width", type=int, default=120,
+                   help="3D pool renderer width before downsampling")
+    p.add_argument("--render-height", type=int, default=90,
+                   help="3D pool renderer height before downsampling")
     p.add_argument("--train-samples", type=int, default=12000)
     p.add_argument("--val-samples", type=int, default=1200)
     p.add_argument("--pool-fraction", type=float, default=0.4,
                    help="share of 3D pool simulator frames (0 = old scenes only)")
     p.add_argument("--batch-size", type=int, default=128)
-    p.add_argument("--epochs-float", type=int, default=120)
-    p.add_argument("--epochs-qat", type=int, default=10)
-    p.add_argument("--lr-float", type=float, default=3e-3)
-    p.add_argument("--lr-qat", type=float, default=2e-4)
+    p.add_argument("--epochs-float", type=int, default=60)
+    p.add_argument("--epochs-qat", type=int, default=8)
+    p.add_argument("--lr-float", type=float, default=8e-4)
+    p.add_argument("--lr-qat", type=float, default=1e-4)
     p.add_argument("--color-weight", type=float, default=3.0,
                    help="weight of the line-colour BCE loss term (raised from 1.5 "
                         "so colours stay well calibrated on curved lines)")
+    p.add_argument("--ring-weight", type=float, default=4.0,
+                   help="weight of the ring head offset/radius MSE loss")
+    p.add_argument("--init-from", default="auto",
+                   help="warm-start weights from an exported vision_36x24_spec.npz; "
+                        "'auto' uses models/vision/vision_36x24_stage1_spec.npz "
+                        "when present, 'none' trains from scratch")
     p.add_argument("--eval-samples", type=int, default=360)
     return p.parse_args(argv)
 

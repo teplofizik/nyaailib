@@ -1,0 +1,103 @@
+{
+  "model": "vision_72x48",
+  "architecture": {
+    "input": [
+      48,
+      72,
+      3
+    ],
+    "conv1": "3x3 s2 3->12 same+relu",
+    "dw1": "3x3 s2 12 depthwise same+relu",
+    "pw1": "1x1 12->16 +relu",
+    "dw2": "3x3 s1 16 depthwise same+relu",
+    "pw2": "1x1 16->16 +relu",
+    "zone_head": "avgpool 4x6 s4x6 -> 1x1 16->2 -> sigmoid -> reshape 18",
+    "line_head": "conv 12x1 12->12 -> relu -> reshape 432 -> dense 432->24 -> relu -> dense 24->8 -> sigmoid",
+    "ring_head": "conv 24x1 12->4 + conv 1x36 12->4 (valid, stride 2 features) -> relu -> reshape 144+96 -> dense 240->16 -> relu -> dense 16->4 -> sigmoid",
+    "output": "concat(line[8], zones[18], ring[4]) = 30"
+  },
+  "samples": {
+    "train": 12000,
+    "train_pool": 4800,
+    "val": 1200,
+    "eval": 360,
+    "eval_pool": 144,
+    "pool_fraction": 0.4
+  },
+  "seed": 20261220,
+  "device": "cpu",
+  "epochs": {
+    "float": 8,
+    "qat": 8
+  },
+  "float_val_loss": 2.629177598953247,
+  "qat_val_loss": 2.6125896724065143,
+  "metrics": {
+    "line_present_acc": 0.85,
+    "line_color_acc": 0.7863636363636364,
+    "line_offset_mae": 0.24026437103748322,
+    "zone_interest_acc": 0.9515432098765432,
+    "zone_interest_precision": 0.7603092783505154,
+    "zone_interest_recall": 0.8217270194986073,
+    "zone_size_mae": 0.03265920281410217,
+    "ring_present_acc": 0.9277777777777778,
+    "ring_dx_mae": 0.35088294744491577,
+    "ring_dy_mae": 0.2249876856803894,
+    "ring_radius_mae": 0.13043957948684692,
+    "overall_mae": 0.09536434710025787,
+    "eval_sim_seconds": 80.27020168304443
+  },
+  "domains": {
+    "scenes": {
+      "line_present_acc": 0.9444444444444444,
+      "line_color_acc": 0.9583333333333334,
+      "line_offset_mae": 0.14109140634536743,
+      "zone_interest_acc": 0.9732510288065843,
+      "zone_interest_precision": 0.867595818815331,
+      "zone_interest_recall": 0.9467680608365019,
+      "zone_size_mae": 0.03229047730565071,
+      "ring_present_acc": 1.0,
+      "ring_dx_mae": 0.0,
+      "ring_dy_mae": 0.0,
+      "ring_radius_mae": 0.0,
+      "overall_mae": 0.07537852972745895,
+      "samples": 216
+    },
+    "pool": {
+      "line_present_acc": 0.7083333333333334,
+      "line_color_acc": 0.4605263157894737,
+      "line_offset_mae": 0.4281710088253021,
+      "zone_interest_acc": 0.9189814814814815,
+      "zone_interest_precision": 0.45544554455445546,
+      "zone_interest_recall": 0.4791666666666667,
+      "zone_size_mae": 0.03321228176355362,
+      "ring_present_acc": 0.8194444444444444,
+      "ring_dx_mae": 0.35088294744491577,
+      "ring_dy_mae": 0.2249876856803894,
+      "ring_radius_mae": 0.13043957948684692,
+      "overall_mae": 0.12534306943416595,
+      "samples": 144
+    }
+  },
+  "scales": {
+    "input": 0.00392156862745098,
+    "hidden_u8": [
+      0.012217570099176145,
+      0.023316160276824354,
+      0.03137254901960784,
+      0.03137254901960784,
+      0.03137254901960784,
+      0.029100132175520356,
+      0.027593714396158854,
+      0.02329415508345062,
+      0.03137254901960784
+    ],
+    "zone_logit_s8": 0.047244094488188976,
+    "line_logit_s8": 0.047244094488188976,
+    "ring_logit_s8": 0.047244094488188976,
+    "output_prob_u8": 0.00392156862745098
+  },
+  "macs": 653248,
+  "arena_bytes": 24192,
+  "weight_params": 22002
+}

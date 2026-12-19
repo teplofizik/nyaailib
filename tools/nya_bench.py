@@ -11,6 +11,9 @@ Examples:
   python tools/nya_bench.py --camera 0
   python tools/nya_bench.py --url http://192.168.1.50:81/stream
   python tools/nya_bench.py --esp32 192.168.1.197:3333
+  python tools/nya_bench.py --pool --auto-line --no-markers
+  python tools/nya_bench.py --pool --auto-marker --preset coward
+  python tools/nya_bench.py --pool --auto-ring
   python tools/nya_bench.py --image scene.jpg --preset brave --smoke-test 1
 """
 
@@ -67,8 +70,19 @@ from nya.bench import (  # noqa: E402
     render_source_view,
     yuv36x24_to_rgb,
 )
-from nya.pool_sim import PoolConfig, PoolSimSource, s_curve_path  # noqa: E402
+from nya.pool_sim import (  # noqa: E402
+    BACKGROUND_STYLES,
+    PoolConfig,
+    PoolSimSource,
+    s_curve_path,
+)
 from nya.line_follow import LineFollower  # noqa: E402
+from nya.marker_approach import (  # noqa: E402
+    MarkerApproacher,
+    default_start_pose,
+    default_target_marker,
+)
+from nya.ring_pass import RingPasser, default_ring  # noqa: E402
 
 AFFECT_LABELS = {
     "fear": "страх · fear",
@@ -323,6 +337,9 @@ class BenchWindow(QMainWindow):
         self._joy_y = 0.0
         self._pool_vertical = 0.0
         self.follower = LineFollower()
+        self.approacher = MarkerApproacher()
+        self.ring_passer = RingPasser()
+        self._ring_done = False
         self.preset_names = list(self.session.psyche.presets.keys())
         self.trait_names = list(self.session.psyche.trait_names)
 
@@ -465,6 +482,8 @@ class BenchWindow(QMainWindow):
              int(round(pool_defaults.depth * 10)), lambda v: f"{v / 10:.1f}"),
             ("sway", "Тряска робота, %", 0, 100,
              int(round(pool_defaults.sway * 100)), lambda v: f"{v}"),
+            ("pattern_contrast", "Контраст фона, %", 0, 150,
+             int(round(pool_defaults.pattern_contrast * 100)), lambda v: f"{v}"),
         ]
         self.pool_sliders: dict[str, QSlider] = {}
         self._pool_formats: dict[str, tuple[QLabel, object]] = {}
@@ -512,6 +531,21 @@ class BenchWindow(QMainWindow):
         )
         rrow.addWidget(self.pool_line_path, 1)
         lay.addLayout(rrow)
+        brow = QHBoxLayout()
+        brow.addWidget(QLabel("Фон:"))
+        self.pool_bg_style = QComboBox()
+        for key, title in (
+            ("tiles", "плитка"),
+            ("plain", "гладкий (без плитки)"),
+            ("stripes", "полосы"),
+            ("bricks", "кирпичная кладка"),
+        ):
+            self.pool_bg_style.addItem(title, key)
+        self.pool_bg_style.currentIndexChanged.connect(
+            lambda _i: self._on_pool_setting_changed()
+        )
+        brow.addWidget(self.pool_bg_style, 1)
+        lay.addLayout(brow)
         self.chk_pool_markers = QCheckBox("Метки-отвлечения на полу/стенах")
         self.chk_pool_markers.setChecked(True)
         self.chk_pool_markers.stateChanged.connect(
@@ -522,6 +556,18 @@ class BenchWindow(QMainWindow):
         self.chk_auto_line.setChecked(False)
         self.chk_auto_line.stateChanged.connect(lambda _state: self._on_auto_line_toggled())
         lay.addWidget(self.chk_auto_line)
+        self.chk_auto_marker = QCheckBox("Авто к метке (страшно → стоп)")
+        self.chk_auto_marker.setChecked(False)
+        self.chk_auto_marker.stateChanged.connect(
+            lambda _state: self._on_auto_marker_toggled()
+        )
+        lay.addWidget(self.chk_auto_marker)
+        self.chk_auto_ring = QCheckBox("Авто в кольцо (центр → пройти)")
+        self.chk_auto_ring.setChecked(False)
+        self.chk_auto_ring.stateChanged.connect(
+            lambda _state: self._on_auto_ring_toggled()
+        )
+        lay.addWidget(self.chk_auto_ring)
         jrow = QHBoxLayout()
         self.joystick = Joystick()
         self.joystick.moved.connect(self._on_joystick)
@@ -687,20 +733,37 @@ class BenchWindow(QMainWindow):
         sv = lambda k: int(self.pool_sliders[k].value())  # noqa: E731
         width = sv("width") / 10.0
         length = sv("length") / 10.0
+        depth = sv("depth") / 10.0
         line_path = None
         if str(self.pool_line_path.currentData()) == "s":
             line_path = s_curve_path(width, length)
+        markers = None if self.chk_pool_markers.isChecked() else ()
+        line_width = 0.12
+        rings = ()
+        if self.chk_auto_marker.isChecked():
+            pool = PoolConfig(width=width, length=length, depth=depth)
+            markers = (default_target_marker(pool),)
+            line_width = 0.0
+        elif self.chk_auto_ring.isChecked():
+            pool = PoolConfig(width=width, length=length, depth=depth)
+            rings = (default_ring(pool),)
+            markers = ()
+            line_width = 0.0
         return PoolConfig(
             visibility=sv("visibility") / 10.0,
             noise=sv("noise") / 10.0,
             cam_pitch_deg=sv("pitch") / 10.0,
             width=width,
             length=length,
-            depth=sv("depth") / 10.0,
+            depth=depth,
             sway=sv("sway") / 100.0,
             line_color_name=str(self.pool_line_color.currentData()),
+            line_width=line_width,
             line_path=line_path,
-            markers=None if self.chk_pool_markers.isChecked() else (),
+            background_style=str(self.pool_bg_style.currentData()),
+            pattern_contrast=sv("pattern_contrast") / 100.0,
+            markers=markers,
+            rings=rings,
         )
 
     def _on_pool_slider(self, key: str, value: int) -> None:
@@ -712,7 +775,8 @@ class BenchWindow(QMainWindow):
         if not isinstance(self.source, PoolSimSource):
             return
         old = self.source.sim.cfg
-        old_key = (old.width, old.length, old.line_path is not None)
+        old_key = (old.width, old.length, old.depth, old.line_path is not None,
+                   tuple((r.x, r.y, r.z, r.radius) for r in (old.rings or ())))
         cfg = self._pool_config_from_ui()
         try:
             self.source.sim.set_config(
@@ -724,16 +788,26 @@ class BenchWindow(QMainWindow):
                 depth=cfg.depth,
                 sway=cfg.sway,
                 line_color_name=cfg.line_color_name,
+                line_width=cfg.line_width,
                 line_path=cfg.line_path,
+                background_style=cfg.background_style,
+                pattern_contrast=cfg.pattern_contrast,
                 markers=cfg.markers,
+                rings=cfg.rings,
             )
         except Exception as exc:
             self._set_error(str(exc))
             return
-        new_key = (cfg.width, cfg.length, cfg.line_path is not None)
-        if self.chk_auto_line.isChecked() and new_key != old_key:
-            self.source.sim.place_on_line(0.15)
-            self.follower.reset()
+        new_key = (cfg.width, cfg.length, cfg.depth, cfg.line_path is not None,
+                   tuple((r.x, r.y, r.z, r.radius) for r in (cfg.rings or ())))
+        if new_key != old_key:
+            if self.chk_auto_ring.isChecked():
+                self._place_robot_for_ring()
+            elif self.chk_auto_marker.isChecked():
+                self._place_robot_for_marker()
+            elif self.chk_auto_line.isChecked() and cfg.line_path is not None:
+                self.source.sim.place_on_line(0.15)
+                self.follower.reset()
         self.lbl_source.setText(self.source.describe())
 
     def _on_joystick(self, x: float, y: float) -> None:
@@ -750,21 +824,95 @@ class BenchWindow(QMainWindow):
                 forward=self._joy_y, turn=self._joy_x, vertical=self._pool_vertical
             )
 
+    def _place_robot_for_marker(self) -> None:
+        if not isinstance(self.source, PoolSimSource):
+            return
+        sim = self.source.sim
+        sx, sy = default_start_pose(sim.cfg)
+        sim.x = float(sx)
+        sim.y = float(sy)
+        sim.z = 0.58 * sim.cfg.depth
+        sim.yaw_deg = 0.0
+        sim._clamp_robot()
+        self.approacher.reset()
+
+    def _place_robot_for_ring(self) -> None:
+        if not isinstance(self.source, PoolSimSource):
+            return
+        sim = self.source.sim
+        sim.x = 0.0
+        sim.y = -0.30 * sim.cfg.length
+        sim.z = 0.58 * sim.cfg.depth
+        sim.yaw_deg = 0.0
+        sim._clamp_robot()
+        self.ring_passer.reset()
+        self._ring_done = False
+
     def _reset_pool_robot(self) -> None:
         if isinstance(self.source, PoolSimSource):
             self.follower.reset()
-            if self.chk_auto_line.isChecked() and self.source.sim.cfg.line_path is not None:
+            self.approacher.reset()
+            self.ring_passer.reset()
+            self._ring_done = False
+            if self.chk_auto_ring.isChecked():
+                self._place_robot_for_ring()
+            elif self.chk_auto_marker.isChecked():
+                self._place_robot_for_marker()
+            elif self.chk_auto_line.isChecked() and self.source.sim.cfg.line_path is not None:
                 self.source.sim.place_on_line(0.15)
             else:
                 self.source.reset_robot()
 
-    def _on_auto_line_toggled(self) -> None:
-        self.follower.reset()
-        if isinstance(self.source, PoolSimSource):
-            if self.chk_auto_line.isChecked() and self.source.sim.cfg.line_path is not None:
-                self.source.sim.place_on_line(0.15)
-        if not self.chk_auto_line.isChecked():
+    def _sync_auto_mode(self) -> None:
+        if not isinstance(self.source, PoolSimSource):
+            return
+        self._on_pool_setting_changed()
+        if self.chk_auto_ring.isChecked():
+            self._place_robot_for_ring()
+        elif self.chk_auto_marker.isChecked():
+            self._place_robot_for_marker()
+        elif self.chk_auto_line.isChecked() and self.source.sim.cfg.line_path is not None:
+            self.source.sim.place_on_line(0.15)
+        else:
             self._apply_pool_control()
+
+    def _on_auto_line_toggled(self) -> None:
+        if self.chk_auto_line.isChecked():
+            if self.chk_auto_marker.isChecked():
+                self.chk_auto_marker.setChecked(False)
+            if self.chk_auto_ring.isChecked():
+                self.chk_auto_ring.setChecked(False)
+        self.follower.reset()
+        self.approacher.reset()
+        self.ring_passer.reset()
+        self._ring_done = False
+        self._sync_auto_mode()
+
+    def _on_auto_marker_toggled(self) -> None:
+        if self.chk_auto_marker.isChecked():
+            if self.chk_auto_line.isChecked():
+                self.chk_auto_line.setChecked(False)
+            if self.chk_auto_ring.isChecked():
+                self.chk_auto_ring.setChecked(False)
+        self.follower.reset()
+        self.approacher.reset()
+        self.ring_passer.reset()
+        self._ring_done = False
+        self._sync_auto_mode()
+
+    def _on_auto_ring_toggled(self) -> None:
+        if self.chk_auto_ring.isChecked():
+            if self.chk_auto_line.isChecked():
+                self.chk_auto_line.setChecked(False)
+            if self.chk_auto_marker.isChecked():
+                self.chk_auto_marker.setChecked(False)
+            # ring task looks more horizontally: default pitch 12 deg
+            self.pool_sliders["pitch"].setValue(120)
+        self.follower.reset()
+        self.approacher.reset()
+        self.ring_passer.reset()
+        self._ring_done = False
+        self._sync_auto_mode()
 
     def _close_source(self) -> None:
         self.timer.stop()
@@ -786,7 +934,11 @@ class BenchWindow(QMainWindow):
             return
         self.source = src
         if isinstance(src, PoolSimSource):
-            if self.chk_auto_line.isChecked() and src.sim.cfg.line_path is not None:
+            if self.chk_auto_ring.isChecked():
+                self._place_robot_for_ring()
+            elif self.chk_auto_marker.isChecked():
+                self._place_robot_for_marker()
+            elif self.chk_auto_line.isChecked() and src.sim.cfg.line_path is not None:
                 src.sim.place_on_line(0.15)
             self._apply_pool_control()
         self.session.reset()
@@ -911,9 +1063,40 @@ class BenchWindow(QMainWindow):
 
         if reset:
             self.follower.reset()
-        if isinstance(self.source, PoolSimSource) and self.chk_auto_line.isChecked():
-            fwd, turn = self.follower.update(result.line_present, result.line_offset, dt)
-            self.source.set_control(forward=fwd, turn=turn, vertical=0.0)
+            self.approacher.reset()
+            self.ring_passer.reset()
+            self._ring_done = False
+        if isinstance(self.source, PoolSimSource):
+            if self.chk_auto_ring.isChecked():
+                if not self._ring_done:
+                    fwd, turn, vert = self.ring_passer.update(
+                        result.ring_present,
+                        result.ring_dx,
+                        result.ring_dy,
+                        result.ring_radius,
+                        result.zone_interest,
+                        result.zone_size,
+                        dt,
+                    )
+                    rings = self.source.sim.cfg.rings
+                    if (self.ring_passer.passed_count >= len(rings) and rings
+                            and self.source.sim.y > rings[-1].y + 0.05):
+                        self._ring_done = True
+                        fwd = turn = vert = 0.0
+                else:
+                    fwd = turn = vert = 0.0
+                self.source.set_control(forward=fwd, turn=turn, vertical=vert)
+            elif self.chk_auto_marker.isChecked():
+                fwd, turn = self.approacher.update(
+                    result.zone_interest,
+                    result.zone_size,
+                    result.affects.get("fear", 0.0),
+                    dt,
+                )
+                self.source.set_control(forward=fwd, turn=turn, vertical=0.0)
+            elif self.chk_auto_line.isChecked():
+                fwd, turn = self.follower.update(result.line_present, result.line_offset, dt)
+                self.source.set_control(forward=fwd, turn=turn, vertical=0.0)
 
         self.model_view.set_rgb(render_model_view(frame.model_yuv, result, scale=10))
         self._refresh_source_view()
@@ -1021,6 +1204,10 @@ def apply_cli_defaults(win: BenchWindow, args) -> None:
         win.chk_pool_markers.setChecked(False)
     if getattr(args, "auto_line", False):
         win.chk_auto_line.setChecked(True)
+    if getattr(args, "auto_marker", False):
+        win.chk_auto_marker.setChecked(True)
+    if getattr(args, "auto_ring", False):
+        win.chk_auto_ring.setChecked(True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1034,6 +1221,12 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--pool", action="store_true", help="3D underwater pool simulator")
     parser.add_argument("--auto-line", action="store_true",
                         help="pool: let the vision model steer the robot along the line")
+    parser.add_argument("--auto-marker", action="store_true",
+                        help="pool: approach the target marker and stop when big/scary "
+                             "(uses the single red wall marker; overrides auto-line)")
+    parser.add_argument("--auto-ring", action="store_true",
+                        help="pool: steer through an upright ring (sets pitch 12 deg, "
+                             "one orange ring, no line/markers; overrides other auto modes)")
     parser.add_argument("--no-markers", action="store_true",
                         help="pool: hide floor/wall markers (line only)")
     parser.add_argument("--curve", action="store_true",

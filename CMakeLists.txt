@@ -157,6 +157,7 @@ if(BUILD_TESTING)
       tests/test_m3_vision.c
       ${NYA_M3_DIR}/m3_golden.h
       models/vision/vision_36x24.c
+      models/vision/vision_72x48.c
       models/sensor/sensor_affect.c
       ${NYA_M2_DIR}/default_psyche.c
     )

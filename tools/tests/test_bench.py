@@ -22,6 +22,7 @@ from nya.bench import (
     load_image_rgb,
     parse_wifi_packets,
     rgb565_to_rgb565_array,
+    rgb_to_yuv,
     rgb_to_yuv36x24,
     render_model_view,
     render_source_view,
@@ -75,6 +76,19 @@ def test_preprocess_crop_and_preview():
     rgba = np.dstack([rgb[:24, :36], np.full((24, 36, 1), 255, dtype=np.uint8)])
     assert rgb_to_yuv36x24(rgba).shape == (24, 36, 3)
 
+    # generic model resolution (e.g. 72x48 for Raspberry Pi): 3:2 crop and
+    # normalised content; the 36x24 wrapper stays bit-identical
+    rng = np.random.default_rng(20261222)
+    src = rng.integers(0, 256, size=(120, 160, 3), dtype=np.uint8)
+    assert np.array_equal(rgb_to_yuv(src, 36, 24), rgb_to_yuv36x24(src))
+    yuv72 = rgb_to_yuv(src, 72, 48)
+    assert yuv72.shape == (48, 72, 3) and yuv72.dtype == np.uint8
+    ref = rgb_to_yuv(src[6:113], 36, 24)
+    # doubled grid box-averages source; brightness/chroma stays in the same range
+    lo = int(yuv72[..., 0].min())
+    hi = int(yuv72[..., 0].max())
+    assert lo <= int(ref[..., 0].mean()) <= hi
+
 
 def test_wifi_packet_build_parse_and_resync():
     rng = np.random.default_rng(7)
@@ -86,7 +100,7 @@ def test_wifi_packet_build_parse_and_resync():
     b5 = rgb[..., 2] >> 3
     px = ((r5.astype(np.uint16) << 11) | (g6.astype(np.uint16) << 5) | b5).astype(">u2")
     frame_bytes = px.tobytes()
-    vision = np.arange(26, dtype=np.uint8) * 3
+    vision = np.arange(30, dtype=np.uint8) * 3
     pkt = build_wifi_packet(
         frame_bytes,
         w,
@@ -131,7 +145,7 @@ def test_udp_chunk_reassembly():
         | ((rgb565[..., 1].astype(np.uint16) >> 2) << 5)
         | (rgb565[..., 2].astype(np.uint16) >> 3)
     ).astype(">u2")
-    vision = (np.arange(26) + 1).astype(np.uint8)
+    vision = (np.arange(30) + 1).astype(np.uint8)
     pkt = build_wifi_packet(px.tobytes(), w, h, vision, seq=5, t_ms=99)
 
     src = WiFiStreamSource("127.0.0.1", 1)
@@ -182,7 +196,7 @@ def test_model_session_processing_presets_and_traits():
     frame, labels = _scene_with_center_circle(5.0)
     assert frame.shape == (24, 36, 3)
     res = session.process(frame, reset=True, dt=0.1)
-    assert res.vision_q.shape == (26,) and res.vision_q.dtype == np.uint8
+    assert res.vision_q.shape == (30,) and res.vision_q.dtype == np.uint8
     assert set(res.affects) == set(AFFECT_NAMES)
     for v in res.affects.values():
         assert 0.0 <= v <= 1.0

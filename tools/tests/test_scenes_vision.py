@@ -136,6 +136,32 @@ def test_random_scenes_deterministic_and_valid():
     assert seen_present
 
 
+def test_scenes_support_other_model_resolutions():
+    rng = np.random.default_rng(77)
+    for _ in range(8):
+        frame, lab = sample_random_scene(rng, augment=True, height=48, width=72)
+        assert frame.shape == (48, 72, 3) and frame.dtype == np.uint8
+        assert lab.zone_interest.shape == (9,) and lab.zone_size.shape == (9,)
+        assert np.all((lab.zone_interest == 0.0) | (lab.zone_interest == 1.0))
+        assert np.all((lab.zone_size >= 0.0) & (lab.zone_size <= 1.0))
+
+    bg = np.full((48, 72, 3), 120.0, dtype=np.float32)
+    line = LineSpec(color_name="red", cx=36.0, slope=0.0, halfwidth=4.0)
+    obj = SceneObject("circle", zone=4, cx=36.0, cy=24.0, radius=6.0, color=(220, 40, 40))
+    frame, lab = render_scene(
+        [obj], line, background=bg, height=48, width=72
+    )
+    assert frame.shape == (48, 72, 3)
+    assert lab.line_present == 1.0 and lab.line_color == LINE_COLORS.index("red")
+    assert lab.line_offset == pytest.approx((36.0 - 35.5) / 35.5, abs=1e-6)
+    assert lab.zone_interest[4] == 1.0
+    assert lab.zone_interest.sum() == 1.0
+    assert lab.zone_size[4] == pytest.approx(math.pi * 36.0 / (16.0 * 24.0), abs=0.05)
+    # line occupies the bottom quarter of the 48-row frame
+    assert int(frame[40, 36, 2]) > 160
+    assert abs(int(frame[4, 36, 0]) - 120) <= 2
+
+
 def test_labels_to_targets_and_decoding():
     labels = VisionLabels(
         line_present=1.0,

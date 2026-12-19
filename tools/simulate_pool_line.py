@@ -28,12 +28,19 @@ REPO_ROOT = TOOLS_DIR.parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
+from nya import compile_graph, load_graph_model  # noqa: E402
+from nya.bench import ModelSession  # noqa: E402
 from nya.line_follow import (  # noqa: E402
     LineFollowResult,
     LineFollowerConfig,
     run_line_follow,
 )
-from nya.pool_sim import PoolConfig, default_line_path, s_curve_path  # noqa: E402
+from nya.pool_sim import (  # noqa: E402
+    BACKGROUND_STYLES,
+    PoolConfig,
+    default_line_path,
+    s_curve_path,
+)
 from nya.vision import LINE_COLORS  # noqa: E402
 
 COLOR_RU = {
@@ -54,6 +61,7 @@ def _print_report(res: LineFollowResult, pool: PoolConfig) -> None:
         f"{', S-кривая' if curve else ''}"
         f"{' + метки-отвлечения' if res.markers else ' (только линия)'}: "
         f"бассейн {pool.width:.1f}x{pool.length:.1f}x{pool.depth:.1f} м, "
+        f"фон {pool.background_style} ({pool.pattern_contrast:.2f}), "
         f"видимость {pool.visibility:.1f} м, seed={s.get('seed', '-')} ==="
     )
     print(
@@ -276,6 +284,10 @@ def parse_args(argv=None):
                    help="S-curve lateral amplitude, metres")
     p.add_argument("--curve-wavelength", type=float, default=5.4,
                    help="S-curve wavelength along the pool, metres")
+    p.add_argument("--background", default="tiles", choices=list(BACKGROUND_STYLES),
+                   help="floor/wall material: tiles, plain, stripes or bricks")
+    p.add_argument("--pattern-contrast", type=float, default=1.0,
+                   help="background pattern contrast (0 = flat colour)")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--pool-length", type=float, default=7.0)
     p.add_argument("--pool-width", type=float, default=5.0)
@@ -290,6 +302,9 @@ def parse_args(argv=None):
                    help="enable pool markers as distractors (default: line only)")
     p.add_argument("--from-reset", action="store_true",
                    help="start from the default PoolSim landing pose instead of line start")
+    p.add_argument("--vision-spec", default=None,
+                   help="vision model spec npz (default 36x24; "
+                        "e.g. models/vision/vision_72x48_spec.npz for RPi)")
     p.add_argument("--out-dir", default=str(REPO_ROOT / "sim_out"))
     p.add_argument("--no-plot", action="store_true")
     return p.parse_args(argv)
@@ -300,6 +315,11 @@ def main(argv=None) -> int:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     colors = list(LINE_COLORS) if args.color == "all" else [args.color]
+    session = None
+    if args.vision_spec:
+        session = ModelSession(
+            vision_model=compile_graph(load_graph_model(args.vision_spec))
+        )
     for color in colors:
         line_path = None
         if args.path == "s":
@@ -317,6 +337,8 @@ def main(argv=None) -> int:
             line_width=args.line_width,
             line_color_name=color,
             line_path=line_path,
+            background_style=args.background,
+            pattern_contrast=args.pattern_contrast,
             markers=None if args.markers else (),
         )
         res = run_line_follow(
@@ -327,6 +349,7 @@ def main(argv=None) -> int:
             seed=args.seed,
             from_reset=args.from_reset,
             collect_frames=not args.no_plot,
+            session=session,
         )
         res.summary["seed"] = args.seed
         _print_report(res, cfg)

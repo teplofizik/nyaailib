@@ -24,7 +24,7 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 
-from .bench import ModelSession, rgb_to_yuv36x24
+from .bench import ModelSession, rgb_to_yuv36x24  # noqa: F401 (re-export)
 from .pool_sim import PoolConfig, PoolSim, default_line_path
 from .vision import LINE_COLORS
 
@@ -277,7 +277,7 @@ def run_line_follow(
     s_now = s_start
     for i in range(steps):
         img = sim.step(dt, control=(forward, turn, 0.0) if i > 0 else (0.0, 0.0, 0.0))
-        yuv = rgb_to_yuv36x24(img)
+        yuv = sess.to_model_yuv(img)
         res = sess.process(yuv, dt=dt, reset=(i == 0))
         gt = sim.vision_labels()
         gt_color = LINE_COLORS[gt.line_color] if 0 <= gt.line_color < len(LINE_COLORS) else None

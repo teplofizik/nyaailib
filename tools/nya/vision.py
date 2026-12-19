@@ -34,7 +34,13 @@ OUTPUT_LINE_OFFSET = 0
 OUTPUT_LINE_PRESENT = 1
 OUTPUT_LINE_COLOR_START = 2
 OUTPUT_ZONES_START = OUTPUT_LINE_COLOR_START + LINE_COLOR_COUNT  # 8
-VISION_OUTPUT_COUNT = OUTPUT_ZONES_START + 2 * ZONE_COUNT  # 26
+OUTPUT_RING_START = OUTPUT_ZONES_START + 2 * ZONE_COUNT           # 26
+OUTPUT_RING_PRESENT = OUTPUT_RING_START + 0
+OUTPUT_RING_DX = OUTPUT_RING_START + 1        # encoded (dx + 1) / 2
+OUTPUT_RING_DY = OUTPUT_RING_START + 2        # encoded (dy + 1) / 2
+OUTPUT_RING_RADIUS = OUTPUT_RING_START + 3    # apparent outer radius / half width
+RING_OUTPUT_COUNT = 4
+VISION_OUTPUT_COUNT = OUTPUT_RING_START + RING_OUTPUT_COUNT  # 30
 OUTPUT_QUANT = 1.0 / 255.0
 
 
@@ -45,6 +51,13 @@ class VisionLabels:
     line_color: int     # index into LINE_COLORS or -1
     zone_interest: np.ndarray  # (9,) float32 in [0, 1]
     zone_size: np.ndarray      # (9,) float32 in [0, 1]
+    # Optional ring/gate target (0 present = none): image-plane centre offset
+    # (-1..1, positive dx = right, positive dy = below) and apparent outer
+    # radius normalised by half the frame width (0..1).
+    ring_present: float = 0.0
+    ring_dx: float = 0.0
+    ring_dy: float = 0.0
+    ring_radius: float = 0.0
 
     def copy(self) -> "VisionLabels":
         return VisionLabels(
@@ -53,11 +66,15 @@ class VisionLabels:
             line_color=int(self.line_color),
             zone_interest=self.zone_interest.copy(),
             zone_size=self.zone_size.copy(),
+            ring_present=float(self.ring_present),
+            ring_dx=float(self.ring_dx),
+            ring_dy=float(self.ring_dy),
+            ring_radius=float(self.ring_radius),
         )
 
 
 def labels_to_targets(labels: VisionLabels) -> np.ndarray:
-    """Packs VisionLabels into the 26-value training target in [0, 1]."""
+    """Packs VisionLabels into the 30-value training target in [0, 1]."""
     t = np.zeros(VISION_OUTPUT_COUNT, dtype=np.float32)
     present = 1.0 if labels.line_present > 0.5 else 0.0
     t[OUTPUT_LINE_OFFSET] = (float(labels.line_offset) + 1.0) * 0.5 if present else 0.5
@@ -67,6 +84,18 @@ def labels_to_targets(labels: VisionLabels) -> np.ndarray:
     for i in range(ZONE_COUNT):
         t[OUTPUT_ZONES_START + 2 * i] = float(labels.zone_interest[i])
         t[OUTPUT_ZONES_START + 2 * i + 1] = float(labels.zone_size[i])
+    rp = 1.0 if labels.ring_present > 0.5 else 0.0
+    t[OUTPUT_RING_PRESENT] = rp
+    if rp > 0.5:
+        dx = float(np.clip(labels.ring_dx, -1.0, 1.0))
+        dy = float(np.clip(labels.ring_dy, -1.0, 1.0))
+        t[OUTPUT_RING_DX] = (dx + 1.0) * 0.5
+        t[OUTPUT_RING_DY] = (dy + 1.0) * 0.5
+        t[OUTPUT_RING_RADIUS] = float(np.clip(labels.ring_radius, 0.0, 1.0))
+    else:
+        t[OUTPUT_RING_DX] = 0.5
+        t[OUTPUT_RING_DY] = 0.5
+        t[OUTPUT_RING_RADIUS] = 0.0
     return t
 
 
@@ -98,6 +127,10 @@ def outputs_to_channels(out_u8: np.ndarray) -> dict[str, float]:
     for i in range(ZONE_COUNT):
         d[f"zone{i}.interest"] = float(v[OUTPUT_ZONES_START + 2 * i])
         d[f"zone{i}.size"] = float(v[OUTPUT_ZONES_START + 2 * i + 1])
+    d["ring.present"] = float(v[OUTPUT_RING_PRESENT])
+    d["ring.dx"] = float(2.0 * v[OUTPUT_RING_DX] - 1.0)
+    d["ring.dy"] = float(2.0 * v[OUTPUT_RING_DY] - 1.0)
+    d["ring.radius"] = float(v[OUTPUT_RING_RADIUS])
     return d
 
 

@@ -52,6 +52,28 @@ class PoolMarker:
     color: tuple[float, float, float] = (0.95, 0.85, 0.15)
 
 
+# Floor/wall background styles: tiled grid, smooth mottled plaster, long
+# painted stripes/lanes or running-bond bricks.  Used to diversify training
+# frames so the vision model does not overfit to tile grout.
+BACKGROUND_STYLES = ("tiles", "plain", "stripes", "bricks")
+
+
+@dataclass
+class PoolRing:
+    """Upright ring/gate in the plane y = y (parallel to pool width/height).
+
+    The robot can swim through the hole of radius `radius`; the coloured band
+    spans radii radius .. radius + thickness.  `x` and `z` are the hole centre.
+    """
+
+    x: float = 0.4
+    y: float = 0.8
+    z: float = 1.0
+    radius: float = 0.62      # inner (passable) radius, metres
+    thickness: float = 0.12   # radial band width, metres
+    color: tuple[float, float, float] = (0.98, 0.62, 0.08)
+
+
 @dataclass
 class PoolConfig:
     width: float = 5.0       # X, metres
@@ -72,7 +94,11 @@ class PoolConfig:
     line_color_name: str = "yellow"
     line_path: tuple[tuple[float, float], ...] | None = None  # None = straight along Y at x=0
     markers: tuple[PoolMarker, ...] | None = None  # None = default markers
+    rings: tuple[PoolRing, ...] = ()               # upright ring/gate targets
     tile_size: float = 0.4
+    background_style: str = "tiles"  # one of BACKGROUND_STYLES (floor)
+    wall_style: str | None = None    # None -> same as background_style
+    pattern_contrast: float = 1.0    # 0 = flat surface, 1 = default contrast
     water_color: tuple[float, float, float] = (0.05, 0.27, 0.35)
     floor_color: tuple[float, float, float] = (0.62, 0.76, 0.80)
     wall_color: tuple[float, float, float] = (0.62, 0.74, 0.80)
@@ -135,6 +161,77 @@ def _smooth_cov(distance: np.ndarray, half: float, aa: float) -> np.ndarray:
     return np.clip((half - distance) / max(aa, 1e-6) + 0.5, 0.0, 1.0).astype(np.float32)
 
 
+def _paint_pattern(
+    base_color: np.ndarray,
+    a: np.ndarray,
+    b: np.ndarray,
+    style: str,
+    tile: float,
+    contrast: float,
+    phase: float = 0.0,
+) -> np.ndarray:
+    """Surface albedo (N,3) for world coordinates a, b (metres) on floor/walls.
+
+    `contrast = 0` yields the flat base colour for every style; at the default
+    contrast 1.0 the "tiles" style matches the original checkerboard+grout look.
+    """
+    base = np.asarray(base_color, dtype=np.float32)
+    n = a.shape[0]
+    tile = max(0.05, float(tile))
+    k = max(0.0, float(contrast))
+    if k == 0.0:
+        return np.repeat(base[None, :], n, axis=0)
+    if style == "plain":
+        mottle = (
+            np.sin(1.9 * a + 0.7 + phase) * np.sin(2.3 * b - 0.4 + phase)
+            + 0.5 * np.sin(5.1 * a - 1.3 * b + 0.5 + phase)
+        )
+        grain = np.sin(53.0 * a + 11.0 + phase) * np.sin(47.0 * b + 7.0)
+        shade = 1.0 + 0.055 * k * mottle + 0.022 * k * grain
+        return base[None, :] * shade[:, None].astype(np.float32)
+    if style == "stripes":
+        width = max(tile * 2.0, 0.12)
+        u = a / width
+        iu = np.floor(u).astype(np.int32)
+        fu = u - iu
+        shade = np.where((iu & 1).astype(bool), 1.0 - 0.13 * k, 1.0)
+        joint = (fu < 0.025) | (fu > 0.975)
+        shade = np.where(joint, shade - 0.10 * k, shade)
+        return base[None, :] * shade[:, None].astype(np.float32)
+    if style == "bricks":
+        u = a / max(tile * 1.9, 0.1)
+        v = b / tile
+        row = np.floor(v).astype(np.int32)
+        uu = u + 0.5 * (row & 1).astype(np.float32)
+        col_i = np.floor(uu).astype(np.int32)
+        fu = uu - col_i
+        fv = v - row
+        checker = ((col_i + row) & 1).astype(bool)
+        shade = np.where(checker, 1.0 - 0.07 * k, 1.0)
+        joint = (fu < 0.018) | (fu > 0.982) | (fv < 0.045) | (fv > 0.955)
+        shade = np.where(joint, shade - 0.28 * k, shade)
+        # subtle per-brick tonal variation
+        var = np.sin(col_i * 12.9898 + row * 78.233) * 43758.5453
+        var = (var - np.floor(var)) - 0.5
+        shade = shade * (1.0 + 0.05 * k * var)
+        return base[None, :] * shade[:, None].astype(np.float32)
+    # default: "tiles" — checkerboard of square tiles with thin grout lines
+    u = a / tile
+    v = b / tile
+    iu = np.floor(u).astype(np.int32)
+    iv = np.floor(v).astype(np.int32)
+    fu = u - iu
+    fv = v - iv
+    checker = ((iu + iv) & 1).astype(bool)
+    shade = np.where(checker, 1.0, 1.0 - 0.08 * k)
+    grout = (fu < 0.022) | (fu > 0.978) | (fv < 0.022) | (fv > 0.978)
+    shade = np.where(grout, 1.0 - 0.30 * k, shade)
+    var = np.sin(iu * 12.9898 + iv * 78.233) * 43758.5453
+    var = (var - np.floor(var)) - 0.5
+    shade = shade * (1.0 + 0.04 * k * var)
+    return base[None, :] * shade[:, None].astype(np.float32)
+
+
 class PoolSim:
     def __init__(self, config: PoolConfig | None = None, seed: int = 1) -> None:
         self.cfg = replace(config) if config is not None else PoolConfig()
@@ -161,6 +258,34 @@ class PoolSim:
             raise ValueError("negative/zero parameter")
         if c.line_color_name not in LINE_PALETTE:
             raise ValueError(f"unknown line colour {c.line_color_name!r}")
+        if c.background_style not in BACKGROUND_STYLES:
+            raise ValueError(
+                f"unknown background_style {c.background_style!r}; "
+                f"expected one of {BACKGROUND_STYLES}"
+            )
+        if c.wall_style is not None and c.wall_style not in BACKGROUND_STYLES:
+            raise ValueError(
+                f"unknown wall_style {c.wall_style!r}; expected one of "
+                f"{BACKGROUND_STYLES} or None"
+            )
+        if (not np.isfinite(c.pattern_contrast)) or c.pattern_contrast < 0.0:
+            raise ValueError("pattern_contrast must be >= 0")
+        for ring in c.rings:
+            if ring.radius <= 0.05 or ring.thickness <= 0.0:
+                raise ValueError("ring radius/thickness must be positive")
+            r_out = float(ring.radius) + float(ring.thickness)
+            if not (np.isfinite(ring.x) and np.isfinite(ring.y) and np.isfinite(ring.z)):
+                raise ValueError("ring position must be finite")
+            if abs(ring.x) + r_out > c.width * 0.5 - 0.05:
+                raise ValueError("ring does not fit inside pool width")
+            if ring.z - r_out < 0.02 or ring.z + r_out > c.depth - 0.05:
+                raise ValueError("ring does not fit inside pool depth")
+            if abs(ring.y) > c.length * 0.5 - 0.1:
+                raise ValueError("ring y is outside the pool")
+            if len(ring.color) != 3 or any(
+                (not np.isfinite(v)) or v < 0.0 or v > 1.0 for v in ring.color
+            ):
+                raise ValueError("ring color must be an RGB triple in 0..1")
         for name in ("water_color", "floor_color", "wall_color", "surface_color"):
             col = getattr(c, name)
             if len(col) != 3 or any((not np.isfinite(v)) or v < 0.0 or v > 1.0 for v in col):
@@ -370,45 +495,30 @@ class PoolSim:
 
         col = np.empty((t.shape[0], 3), dtype=np.float32)
         tile = max(0.05, c.tile_size)
-        grout_w = 0.022
 
-        # ---- floor tiles ---------------------------------------------------
+        # ---- floor / wall backgrounds --------------------------------------
         floor_a = np.array(c.floor_color, dtype=np.float32)
-        floor_b = floor_a * 0.92
-        floor_g = floor_a * 0.70
         wall_a = np.array(c.wall_color, dtype=np.float32)
-        wall_b = wall_a * 0.92
-        wall_g = wall_a * 0.68
         surf_a = np.array(c.surface_color, dtype=np.float32)
+        style = c.background_style
+        contrast = float(c.pattern_contrast)
 
         idx = np.nonzero(face == FLOOR)[0]
         if idx.size:
-            u = hx[idx] / tile
-            v = hy[idx] / tile
-            fu = u - np.floor(u)
-            fv = v - np.floor(v)
-            checker = ((np.floor(u) + np.floor(v)).astype(np.int32) & 1).astype(bool)
-            base = np.where(checker[:, None], floor_a[None, :], floor_b[None, :])
-            grout = (fu < grout_w) | (fu > 1.0 - grout_w) | (fv < grout_w) | (fv > 1.0 - grout_w)
-            base[grout] = floor_g
-            col[idx] = base
+            col[idx] = _paint_pattern(
+                floor_a, hx[idx], hy[idx], style, tile, contrast, phase=0.0
+            )
 
-        # ---- wall tiles ----------------------------------------------------
         idx = np.nonzero(face >= 2)[0]
         if idx.size:
             f = face[idx]
             xwall = (f == WALL_X_MINUS) | (f == WALL_X_PLUS)
             a = np.where(xwall, hy[idx], hx[idx])
             b = hz[idx]
-            u = a / tile
-            v = b / tile
-            fu = u - np.floor(u)
-            fv = v - np.floor(v)
-            checker = ((np.floor(u) + np.floor(v)).astype(np.int32) & 1).astype(bool)
-            base = np.where(checker[:, None], wall_a[None, :], wall_b[None, :])
-            grout = (fu < grout_w) | (fu > 1.0 - grout_w) | (fv < grout_w) | (fv > 1.0 - grout_w)
-            base[grout] = wall_g
-            col[idx] = base
+            wall_pattern = c.wall_style if c.wall_style is not None else style
+            col[idx] = _paint_pattern(
+                wall_a, a, b, wall_pattern, tile, contrast, phase=1.7
+            )
 
         # ---- water surface -------------------------------------------------
         idx = np.nonzero(face == SURFACE)[0]
@@ -483,11 +593,51 @@ class PoolSim:
             mc = np.array(m.color, dtype=np.float32)
             col[idx] = col[idx] * (1.0 - cov[:, None]) + mc[None, :] * cov[:, None]
 
+        # ---- upright ring/gate targets ------------------------------------
+        rings = c.rings or ()
+        t_render = t
+        if rings:
+            best_t = np.full(t.shape, big, dtype=np.float32)
+            best_cov = np.zeros(t.shape, dtype=np.float32)
+            best_ring = np.full(t.shape, -1, dtype=np.int32)
+            ray_ok = dy > 1e-5
+            dy_safe = np.where(ray_ok, dy, np.float32(1.0))
+            for ri, ring in enumerate(rings):
+                t_plane = (np.float32(ring.y) - oy) / dy_safe
+                ok = ray_ok & (t_plane > 0.05) & (t_plane < t)
+                if not np.any(ok):
+                    continue
+                xr = ox + dx * t_plane
+                zr = oz + dz * t_plane
+                rr = np.sqrt((xr - np.float32(ring.x)) ** 2 +
+                             (zr - np.float32(ring.z)) ** 2)
+                r_in = np.float32(ring.radius)
+                r_out = np.float32(ring.radius + ring.thickness)
+                aa = 0.012
+                cov = (
+                    np.clip((rr - r_in) / aa + 0.5, 0.0, 1.0)
+                    * np.clip((r_out - rr) / aa + 0.5, 0.0, 1.0)
+                )
+                hit = ok & (cov > 0.0) & (t_plane < best_t)
+                if np.any(hit):
+                    best_t[hit] = t_plane[hit]
+                    best_cov[hit] = cov[hit]
+                    best_ring[hit] = ri
+            if np.any(best_ring >= 0):
+                for ri, ring in enumerate(rings):
+                    hmask = best_ring == ri
+                    if not np.any(hmask):
+                        continue
+                    rc = np.array(ring.color, dtype=np.float32)
+                    a = best_cov[hmask][:, None]
+                    col[hmask] = col[hmask] * (1.0 - a) + rc[None, :] * a
+                t_render = np.where(best_ring >= 0, best_t, t)
+
         # ---- water attenuation / fog --------------------------------------
         vis = max(float(c.visibility), 0.1)
         k = 3.0 / vis
         absorb = np.array([1.12, 0.96, 0.82], dtype=np.float32)
-        trans = np.exp(-t[:, None] * (np.float32(k) * absorb)[None, :])
+        trans = np.exp(-t_render[:, None] * (np.float32(k) * absorb)[None, :])
         water = np.array(c.water_color, dtype=np.float32)
         col = col * trans + water[None, :] * (1.0 - trans)
         col *= self._vignette_mask().reshape(-1, 1)
@@ -712,15 +862,91 @@ class PoolSim:
         interest = np.where(zone_cov > 0.05, 1.0, 0.0).astype(np.float32)
         return interest, zone_cov.astype(np.float32)
 
+    def ring_ground_truth(self) -> tuple[float, float, float, float]:
+        """(present, dx, dy, radius) of the nearest visible upright ring.
+
+        dx/dy are the ring-centre offsets in [-1, 1] on the 36x24 model view
+        (positive = right/down); radius is the apparent outer radius normalized
+        by half the frame width (0..1).  When several rings are visible the
+        nearest (largest) one is labelled as the target.
+        """
+        rings = self.cfg.rings or ()
+        if not rings:
+            return 0.0, 0.0, 0.0, 0.0
+        origin, rot, tan_h, W, H = self.camera_pose()
+        origin64 = origin.astype(np.float64)
+        rot64 = rot.astype(np.float64)
+        ang = np.linspace(0.0, 2.0 * math.pi, 24, endpoint=False)
+        cos_a = np.cos(ang)
+        sin_a = np.sin(ang)
+        floor_c = np.array(self.cfg.floor_color, dtype=np.float32)
+        wall_c = np.array(self.cfg.wall_color, dtype=np.float32)
+        water_c = np.array(self.cfg.water_color, dtype=np.float32)
+        best: tuple[float, float, float, float] | None = None
+        for ring in rings:
+            center = np.array([ring.x, ring.y, ring.z], dtype=np.float64)
+            cam_depth = float((center - origin64) @ rot64[:, 2])
+            if cam_depth <= 0.5:
+                continue
+            r_out = float(ring.radius + ring.thickness)
+            pts = np.stack(
+                [center[0] + r_out * cos_a, np.full_like(cos_a, center[1]),
+                 center[2] + r_out * sin_a],
+                axis=1,
+            ).astype(np.float32)
+            u, v, valid, _, _ = self._project_points(pts)
+            if not np.all(valid):
+                continue
+            um, vm = self._render_to_model_uv(u, v, W, H)
+            uc, vc, validc, _, _ = self._project_points(center[None, :].astype(np.float32))
+            if not bool(validc[0]):
+                continue
+            umc, vmc = self._render_to_model_uv(uc, vc, W, H)
+            umc, vmc = float(umc[0]), float(vmc[0])
+            radius_px = float(np.mean(np.hypot(um - umc, vm - vmc)))
+            radius_norm = radius_px / 18.0
+            dx = (umc - 17.5) / 18.0
+            dy = (vmc - 11.5) / 12.0
+            if radius_norm < 0.055 or radius_norm > 1.0:
+                continue
+            if abs(dx) > 0.96 or abs(dy) > 0.96:
+                continue
+            dist = float(np.linalg.norm(center - origin64))
+            rc = np.array(ring.color, dtype=np.float32)
+            contrast = max(
+                float(np.linalg.norm(rc - floor_c)),
+                float(np.linalg.norm(rc - wall_c)),
+                float(np.linalg.norm(rc - water_c)),
+            )
+            eff = contrast * self._transmittance(dist)
+            band_px = radius_px * float(ring.thickness) / r_out
+            if eff < 0.055 or band_px < 0.25:
+                continue
+            if eff * min(band_px, 1.0) < 0.035:
+                continue
+            if best is None or radius_norm > best[3] + 1e-6:
+                best = (
+                    1.0,
+                    float(np.clip(dx, -1.0, 1.0)),
+                    float(np.clip(dy, -1.0, 1.0)),
+                    float(np.clip(radius_norm, 0.0, 1.0)),
+                )
+        return best if best is not None else (0.0, 0.0, 0.0, 0.0)
+
     def vision_labels(self) -> VisionLabels:
         present, offset, color = self.line_ground_truth()
         interest, size = self.zone_ground_truth()
+        rp, rdx, rdy, rr = self.ring_ground_truth()
         return VisionLabels(
             line_present=float(present),
             line_offset=float(offset),
             line_color=int(color),
             zone_interest=interest,
             zone_size=size,
+            ring_present=float(rp),
+            ring_dx=float(rdx),
+            ring_dy=float(rdy),
+            ring_radius=float(rr),
         )
 
 

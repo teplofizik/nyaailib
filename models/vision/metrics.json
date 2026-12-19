@@ -13,7 +13,8 @@
     "pw2": "1x1 16->16 +relu",
     "zone_head": "avgpool 2x3 s2x3 -> 1x1 16->2 -> sigmoid -> reshape 18",
     "line_head": "conv 12x1 12->12 -> relu -> reshape 216 -> dense 216->24 -> relu -> dense 24->8 -> sigmoid",
-    "output": "concat(line[8], zones[18]) = 26"
+    "ring_head": "conv 12x1 12->4 + conv 1x18 12->4 (valid, stride 2 features) -> relu -> reshape 72+48 -> dense 120->16 -> relu -> dense 16->4 -> sigmoid",
+    "output": "concat(line[8], zones[18], ring[4]) = 30"
   },
   "samples": {
     "train": 12000,
@@ -26,62 +27,77 @@
   "seed": 20261220,
   "device": "cpu",
   "epochs": {
-    "float": 120,
-    "qat": 10
+    "float": 60,
+    "qat": 8
   },
-  "float_val_loss": 1.5323557567596435,
-  "qat_val_loss": 1.5200805854797363,
+  "float_val_loss": 2.751856056849162,
+  "qat_val_loss": 2.7478534762064615,
   "metrics": {
-    "line_present_acc": 0.875,
-    "line_color_acc": 0.8186046511627907,
-    "line_offset_mae": 0.2493017315864563,
-    "zone_interest_acc": 0.9601851851851851,
-    "zone_interest_precision": 0.7640117994100295,
-    "zone_interest_recall": 0.8409090909090909,
-    "zone_size_mae": 0.03182736039161682,
-    "overall_mae": 0.059683363884687424,
-    "eval_sim_seconds": 17.324616193771362
+    "line_present_acc": 0.8222222222222222,
+    "line_color_acc": 0.7417840375586855,
+    "line_offset_mae": 0.2378273606300354,
+    "zone_interest_acc": 0.95,
+    "zone_interest_precision": 0.7716535433070866,
+    "zone_interest_recall": 0.7967479674796748,
+    "zone_size_mae": 0.03373442590236664,
+    "ring_present_acc": 0.9027777777777778,
+    "ring_dx_mae": 0.33415335416793823,
+    "ring_dy_mae": 0.2513028383255005,
+    "ring_radius_mae": 0.11248303204774857,
+    "overall_mae": 0.09976258128881454,
+    "eval_sim_seconds": 19.326520919799805
   },
   "domains": {
     "scenes": {
-      "line_present_acc": 0.9444444444444444,
-      "line_color_acc": 0.9150326797385621,
-      "line_offset_mae": 0.18814463913440704,
-      "zone_interest_acc": 0.9783950617283951,
-      "zone_interest_precision": 0.9112903225806451,
-      "zone_interest_recall": 0.9186991869918699,
-      "zone_size_mae": 0.031684957444667816,
-      "overall_mae": 0.043125804513692856,
+      "line_present_acc": 0.9212962962962963,
+      "line_color_acc": 0.9496402877697842,
+      "line_offset_mae": 0.14736652374267578,
+      "zone_interest_acc": 0.9753086419753086,
+      "zone_interest_precision": 0.8905109489051095,
+      "zone_interest_recall": 0.9312977099236641,
+      "zone_size_mae": 0.03576206788420677,
+      "ring_present_acc": 1.0,
+      "ring_dx_mae": 0.0,
+      "ring_dy_mae": 0.0,
+      "ring_radius_mae": 0.0,
+      "overall_mae": 0.07872015237808228,
       "samples": 216
     },
     "pool": {
-      "line_present_acc": 0.7708333333333334,
-      "line_color_acc": 0.5806451612903226,
-      "line_offset_mae": 0.40022164583206177,
-      "zone_interest_acc": 0.9328703703703703,
-      "zone_interest_precision": 0.3626373626373626,
-      "zone_interest_recall": 0.532258064516129,
-      "zone_size_mae": 0.03204096853733063,
-      "overall_mae": 0.08451970666646957,
+      "line_present_acc": 0.6736111111111112,
+      "line_color_acc": 0.35135135135135137,
+      "line_offset_mae": 0.4077470600605011,
+      "zone_interest_acc": 0.9120370370370371,
+      "zone_interest_precision": 0.4672897196261682,
+      "zone_interest_recall": 0.4672897196261682,
+      "zone_size_mae": 0.030692966654896736,
+      "ring_present_acc": 0.7569444444444444,
+      "ring_dx_mae": 0.33415335416793823,
+      "ring_dy_mae": 0.2513028383255005,
+      "ring_radius_mae": 0.11248303204774857,
+      "overall_mae": 0.13132624328136444,
       "samples": 144
     }
   },
   "scales": {
     "input": 0.00392156862745098,
     "hidden_u8": [
-      0.012321162971795774,
-      0.016112357681872802,
+      0.01135542953715605,
+      0.01692708875618729,
+      0.0274702216129677,
       0.03137254901960784,
       0.03137254901960784,
       0.03137254901960784,
       0.03137254901960784,
-      0.03137254901960784
+      0.019064134896970265,
+      0.028752327526316925
     ],
     "zone_logit_s8": 0.047244094488188976,
     "line_logit_s8": 0.047244094488188976,
+    "ring_logit_s8": 0.047244094488188976,
     "output_prob_u8": 0.00392156862745098
   },
-  "macs": 144552,
+  "macs": 167272,
   "arena_bytes": 6048,
-  "weight_params": 8278
+  "weight_params": 11730
 }

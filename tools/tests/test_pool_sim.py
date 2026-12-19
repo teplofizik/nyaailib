@@ -9,9 +9,11 @@ import pytest
 
 from nya.pool_dataset import generate_pool_dataset, random_pool_config, sample_pool_frame
 from nya.pool_sim import (
+    BACKGROUND_STYLES,
     LINE_PALETTE,
     PoolConfig,
     PoolMarker,
+    PoolRing,
     PoolSim,
     PoolSimSource,
     default_line_path,
@@ -179,6 +181,71 @@ def test_config_validation():
         sim.set_config(depth=0.1)
 
 
+def test_background_patterns_render_and_validate():
+    base = _clean_cfg(visibility=25.0)
+    imgs = {}
+    for style in BACKGROUND_STYLES:
+        cfg = replace(base, background_style=style)
+        img = PoolSim(cfg, seed=3).step(0.05)
+        assert img.shape == (120, 160, 3) and img.dtype == np.uint8
+        assert np.array_equal(img, PoolSim(cfg, seed=3).step(0.05))
+        imgs[style] = img
+    for a, b in (("tiles", "plain"), ("tiles", "stripes"), ("tiles", "bricks"),
+                 ("plain", "bricks")):
+        diff = float(np.mean(np.abs(imgs[a].astype(np.float32) - imgs[b].astype(np.float32))))
+        assert diff > 1.5, (a, b, diff)
+    # floor and wall can use different materials
+    mixed = PoolSim(replace(base, background_style="plain", wall_style="tiles"), seed=3).step(0.05)
+    assert not np.array_equal(mixed, imgs["plain"])
+    assert not np.array_equal(mixed, imgs["tiles"])
+    # zero contrast equals flat coloured surfaces for every style
+    flat = [PoolSim(replace(base, background_style=s, pattern_contrast=0.0), seed=3).step(0.05)
+            for s in BACKGROUND_STYLES]
+    for im in flat[1:]:
+        assert np.array_equal(flat[0], im)
+    with pytest.raises(ValueError):
+        PoolSim(replace(base, background_style="lava"))
+    with pytest.raises(ValueError):
+        PoolSim(replace(base, wall_style="lava"))
+    with pytest.raises(ValueError):
+        PoolSim(replace(base, pattern_contrast=-0.5))
+
+
+def test_ring_rendering_labels_and_validation():
+    ring = PoolRing(0.45, 0.8, 1.28, 0.62, 0.12, (0.98, 0.62, 0.08))
+    cfg = _clean_cfg(visibility=20.0, line_width=0.0, markers=(),
+                     rings=(ring,), cam_pitch_deg=12.0)
+    sim = PoolSim(cfg, seed=1)
+    sim.y = -2.10
+    sim.z = 1.276
+    img = sim.step(0.05)
+    assert img.shape == (120, 160, 3)
+    assert np.array_equal(img, PoolSim(cfg, seed=1).step(0.05))
+    present, dx, dy, radius = sim.ring_ground_truth()
+    assert present == 1.0 and 0.15 < radius < 0.6 and -0.7 < dy < 0.1
+    assert np.array_equal(img, PoolSim(cfg, seed=1).step(0.05))
+    no_ring = PoolSim(replace(cfg, rings=()), seed=1).step(0.05)
+    diff = float(np.mean(np.abs(img.astype(np.float32) - no_ring.astype(np.float32))))
+    assert diff > 1.0
+    # robot shifted right of the ring sees it on the left (dx < 0)
+    s2 = PoolSim(cfg, seed=1)
+    s2.x, s2.y, s2.z, s2.yaw_deg = 1.1, -2.10, 1.276, 0.0
+    s2._clamp_robot()
+    s2.step(0.05)
+    lab = s2.vision_labels()
+    assert lab.ring_present == 1.0 and lab.ring_dx < -0.1
+    assert lab.ring_radius > 0.1
+    # no rings -> absent
+    assert PoolSim(_clean_cfg(rings=()), seed=1).ring_ground_truth() == (0.0, 0.0, 0.0, 0.0)
+    # geometry validation
+    with pytest.raises(ValueError):
+        PoolSim(replace(_clean_cfg(), rings=(PoolRing(2.4, 0.0, 1.0, 0.5, 0.1, (1, 1, 1)),)))
+    with pytest.raises(ValueError):
+        PoolSim(replace(_clean_cfg(), rings=(PoolRing(0.0, 9.0, 1.0, 0.5, 0.1, (1, 1, 1)),)))
+    with pytest.raises(ValueError):
+        PoolSim(replace(_clean_cfg(), rings=(PoolRing(0.0, 0.0, 1.0, 0.0, 0.1, (1, 1, 1)),)))
+
+
 def test_ground_truth_line_labels():
     sim = PoolSim(_clean_cfg(), seed=1)
     sim.step(0.05)
@@ -232,7 +299,7 @@ def test_ground_truth_zone_labels_and_visibility():
 def test_pool_dataset_samples_determinism_and_variety():
     frames, labels, targets = generate_pool_dataset(16, 123)
     assert frames.shape == (16, 3, 24, 36) and frames.dtype == np.uint8
-    assert targets.shape == (16, 26)
+    assert targets.shape == (16, 30)
     assert np.isfinite(targets).all() and targets.min() >= 0.0 and targets.max() <= 1.0
     assert len(labels) == 16
     assert np.array_equal(frames, generate_pool_dataset(16, 123)[0])
@@ -251,6 +318,12 @@ def test_pool_dataset_samples_determinism_and_variety():
     assert len({c.line_color_name for c in cfgs}) >= 5
     assert len({c.wall_color for c in cfgs}) >= 8
     assert len({round(c.depth, 1) for c in cfgs}) > 15
+    # backgrounds: several materials, contrasts, tile scales, mixed floor/walls
+    assert len({c.background_style for c in cfgs}) >= 3
+    assert len({c.wall_style for c in cfgs}) >= 3
+    assert len({round(c.pattern_contrast, 2) for c in cfgs}) > 25
+    assert max(c.tile_size for c in cfgs) - min(c.tile_size for c in cfgs) > 0.4
+    assert any(c.wall_style != c.background_style for c in cfgs)
     angles = set()
     for c in cfgs:
         path = c.line_path
